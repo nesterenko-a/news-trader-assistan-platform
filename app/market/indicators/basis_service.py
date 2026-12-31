@@ -14,23 +14,17 @@ from datetime import date, timedelta
 from sqlalchemy import select
 
 from app.db.models import MarketCandle, Security
+from app.market.candles import load_daily_rows
 from app.market.indicators.basis import DEFAULT_PARAMS, calculate_basis
 from app.market.indicators.base import IndicatorResult
 from app.market.oi_data import nearest_future
 
 
 async def _load_closes(session, security_id: int, days: int) -> list[tuple[date, float]]:
-    rows = (
-        await session.scalars(
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security_id,
-                MarketCandle.trading_date >= date.today() - timedelta(days=days),
-                MarketCandle.close.is_not(None),
-            )
-            .order_by(MarketCandle.trading_date)
-        )
-    ).all()
+    rows = await load_daily_rows(
+        session, MarketCandle, security_id,
+        from_date=date.today() - timedelta(days=days), require_close=True,
+    )
     return [(c.trading_date, c.close) for c in rows]
 
 

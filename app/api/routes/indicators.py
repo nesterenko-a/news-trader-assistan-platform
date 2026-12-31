@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.market.candles import load_daily_rows
 from app.db.connection import get_session
 from app.db.models import (
     MarketCandle,
@@ -205,14 +206,9 @@ async def calculate_indicator(
         return result
 
     if name == "volume_profile":
-        candle_q = (
-            select(MarketCandle)
-            .where(MarketCandle.security_id == security.id)
-            .order_by(MarketCandle.trading_date)
+        candles = await load_daily_rows(
+            session, MarketCandle, security.id, limit=limit
         )
-        candles = (await session.scalars(candle_q)).all()
-        if limit is not None:
-            candles = candles[-limit:]
         return _result_to_dict(
             calculate_volume_profile(
                 candles,
@@ -227,17 +223,9 @@ async def calculate_indicator(
         )
 
     if name == "support_resistance":
-        candle_q = (
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security.id,
-                MarketCandle.close.is_not(None),
-            )
-            .order_by(MarketCandle.trading_date)
+        candles = await load_daily_rows(
+            session, MarketCandle, security.id, require_close=True, limit=limit
         )
-        candles = (await session.scalars(candle_q)).all()
-        if limit is not None:
-            candles = candles[-limit:]
         return _result_to_dict(
             calculate_support_resistance(
                 candles,
@@ -256,21 +244,9 @@ async def calculate_indicator(
         )
 
     if name in ("bollinger", "atr", "adx", "rsi"):
-        candle_q = (
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security.id,
-                MarketCandle.close.is_not(None),
-            )
-            .order_by(MarketCandle.trading_date)
+        candles = await load_daily_rows(
+            session, MarketCandle, security.id, from_date=from_, till_date=to, require_close=True, limit=limit
         )
-        if from_ is not None:
-            candle_q = candle_q.where(MarketCandle.trading_date >= from_)
-        if to is not None:
-            candle_q = candle_q.where(MarketCandle.trading_date <= to)
-        candles = (await session.scalars(candle_q)).all()
-        if limit is not None:
-            candles = candles[-limit:]
         if name == "bollinger":
             return _result_to_dict(
                 calculate_bollinger(candles, params={"period": period, "k": k})
@@ -286,21 +262,9 @@ async def calculate_indicator(
         eff_slow = slow if slow is not None else 26
         if eff_fast >= eff_slow:
             raise HTTPException(status_code=422, detail="fast должен быть меньше slow")
-        candle_q = (
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security.id,
-                MarketCandle.close.is_not(None),
-            )
-            .order_by(MarketCandle.trading_date)
+        candles = await load_daily_rows(
+            session, MarketCandle, security.id, from_date=from_, till_date=to, require_close=True, limit=limit
         )
-        if from_ is not None:
-            candle_q = candle_q.where(MarketCandle.trading_date >= from_)
-        if to is not None:
-            candle_q = candle_q.where(MarketCandle.trading_date <= to)
-        candles = (await session.scalars(candle_q)).all()
-        if limit is not None:
-            candles = candles[-limit:]
         params = {"fast": fast, "slow": slow, "signal": signal}
         if name == "ema":
             return _result_to_dict(calculate_ema(candles, params=params))
@@ -335,24 +299,12 @@ async def _calculate_oi(
     limit: int | None,
     params: dict,
 ) -> IndicatorResult:
-    candle_q = select(MarketCandle).where(MarketCandle.security_id == security.id)
-    oi_q = select(MarketOpenPosition).where(
-        MarketOpenPosition.security_id == security.id
+    candles = await load_daily_rows(
+        session, MarketCandle, security.id, from_date=from_date, till_date=till_date, limit=limit
     )
-    if from_date is not None:
-        candle_q = candle_q.where(MarketCandle.trading_date >= from_date)
-        oi_q = oi_q.where(MarketOpenPosition.trading_date >= from_date)
-    if till_date is not None:
-        candle_q = candle_q.where(MarketCandle.trading_date <= till_date)
-        oi_q = oi_q.where(MarketOpenPosition.trading_date <= till_date)
-    candle_q = candle_q.order_by(MarketCandle.trading_date)
-    oi_q = oi_q.order_by(MarketOpenPosition.trading_date)
-
-    candles = (await session.scalars(candle_q)).all()
-    oi_rows = (await session.scalars(oi_q)).all()
-    if limit is not None:
-        candles = candles[-limit:]
-        oi_rows = oi_rows[-limit:]
+    oi_rows = await load_daily_rows(
+        session, MarketOpenPosition, security.id, from_date=from_date, till_date=till_date, limit=limit
+    )
 
     close_by_date = {c.trading_date: c.close for c in candles}
     oi_by_date = {r.trading_date: r.open_position for r in oi_rows}

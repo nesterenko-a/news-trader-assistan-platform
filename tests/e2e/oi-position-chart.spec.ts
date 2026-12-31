@@ -22,3 +22,11 @@ test("График OI переключает группу и период и п�
   await expect(page.locator("#oi-position-chart")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
 });
+
+test("RSI учитывает границы истории свечей", async ({ page }) => {
+  await page.goto("/indicators?name=rsi&ticker=SBER");
+  await expect(page.getByText(/^RSI=\d.*состояние=/)).toBeVisible();
+  await page.goto("/indicators?name=rsi&ticker=SBER&to=2000-01-01");
+  await expect(page.getByText(/^RSI=\d.*состояние=/)).toHaveCount(0);
+  await expect(page.locator('input[name="ticker"]').first()).toHaveValue("SBER");
+});

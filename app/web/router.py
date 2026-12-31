@@ -56,6 +56,7 @@ from app.paper.service import (
     reset_account,
 )
 from app.notices.service import dismiss_all_notices, dismiss_notice, notice_state
+from app.market.candles import load_daily_rows
 from app.db.connection import get_session
 from app.db.models import (
     FuturesTemplate,
@@ -618,30 +619,14 @@ async def _build_oi_charts(
     to_date: date | None = None,
 ) -> tuple[dict | None, dict | None, dict | None, dict | None]:
     """Двойной график OI+цена и столбцы ΔOI по данным фьючерса (как на /indicators)."""
-    oi_rows = (
-        await session.scalars(
-            select(MarketOpenPosition)
-            .where(MarketOpenPosition.security_id == security.id)
-            .order_by(MarketOpenPosition.trading_date)
-        )
-    ).all()
-    if from_date is not None:
-        oi_rows = [row for row in oi_rows if row.trading_date >= from_date]
-    if to_date is not None:
-        oi_rows = [row for row in oi_rows if row.trading_date <= to_date]
+    oi_rows = await load_daily_rows(
+        session, MarketOpenPosition, security.id, from_date=from_date, till_date=to_date
+    )
     if not oi_rows:
         return None, None, None, None
-    candles = (
-        await session.scalars(
-            select(MarketCandle)
-            .where(MarketCandle.security_id == security.id)
-            .order_by(MarketCandle.trading_date)
-        )
-    ).all()
-    if from_date is not None:
-        candles = [row for row in candles if row.trading_date >= from_date]
-    if to_date is not None:
-        candles = [row for row in candles if row.trading_date <= to_date]
+    candles = await load_daily_rows(
+        session, MarketCandle, security.id, from_date=from_date, till_date=to_date
+    )
     close_by_date = {c.trading_date: c.close for c in candles}
     volume_by_date = {c.trading_date: c.volume for c in candles}
     oi_by_date = {r.trading_date: r.open_position for r in oi_rows}
@@ -938,18 +923,10 @@ async def indicators_page(
                 vp_error = "Бумага не найдена."
             else:
                 vp_security_name = security.name
-                vp_candles = (
-                    await session.scalars(
-                        select(MarketCandle)
-                        .where(
-                            MarketCandle.security_id == security.id,
-                            MarketCandle.trading_date
-                            >= date.today()
-                            - timedelta(days=max(vp_period_used * 2, 90)),
-                        )
-                        .order_by(MarketCandle.trading_date)
-                    )
-                ).all()
+                vp_candles = await load_daily_rows(
+                    session, MarketCandle, security.id,
+                    from_date=date.today() - timedelta(days=max(vp_period_used * 2, 90)),
+                )
                 vp_result = calculate_volume_profile(
                     vp_candles, params={"period": vp_period_used}
                 )
@@ -996,21 +973,10 @@ async def indicators_page(
                 if eff_fast >= eff_slow:
                     ema_error = "fast должен быть меньше slow"
                 else:
-                    candle_q = (
-                        select(MarketCandle)
-                        .where(
-                            MarketCandle.security_id == security.id,
-                            MarketCandle.close.is_not(None),
-                        )
-                        .order_by(MarketCandle.trading_date)
+                    candles = await load_daily_rows(
+                        session, MarketCandle, security.id,
+                        from_date=from_, till_date=to, require_close=True, limit=300,
                     )
-                    if from_ is not None:
-                        candle_q = candle_q.where(MarketCandle.trading_date >= from_)
-                    if to is not None:
-                        candle_q = candle_q.where(MarketCandle.trading_date <= to)
-                    candles = (
-                        await session.scalars(candle_q)
-                    ).all()[-300:]
                     result = (
                         calculate_ema(candles, params=ema_params)
                         if indicator_name == "ema"
@@ -1072,15 +1038,10 @@ async def indicators_page(
                 sr_error = "Бумага не найдена."
             else:
                 sr_security_name = security.name
-                candle_q = (
-                    select(MarketCandle)
-                    .where(
-                        MarketCandle.security_id == security.id,
-                        MarketCandle.close.is_not(None),
-                    )
-                    .order_by(MarketCandle.trading_date)
+                candles = await load_daily_rows(
+                    session, MarketCandle, security.id,
+                    require_close=True, limit=max(sr_window_used * 3, 90),
                 )
-                candles = (await session.scalars(candle_q)).all()[-max(sr_window_used * 3, 90):]
                 sr_result = calculate_support_resistance(
                     candles, params={"window": sr_window_used}
                 )
@@ -1180,19 +1141,10 @@ async def indicators_page(
                 tech_error = "Бумага не найдена."
             else:
                 tech_security_name = security.name
-                candle_q = (
-                    select(MarketCandle)
-                    .where(
-                        MarketCandle.security_id == security.id,
-                        MarketCandle.close.is_not(None),
-                    )
-                    .order_by(MarketCandle.trading_date)
+                candles = await load_daily_rows(
+                    session, MarketCandle, security.id,
+                    from_date=from_, till_date=to, require_close=True, limit=300,
                 )
-                if from_ is not None:
-                    candle_q = candle_q.where(MarketCandle.trading_date >= from_)
-                if to is not None:
-                    candle_q = candle_q.where(MarketCandle.trading_date <= to)
-                candles = (await session.scalars(candle_q)).all()[-300:]
                 if indicator_name == "bollinger":
                     result = calculate_bollinger(
                         candles,
@@ -1285,18 +1237,10 @@ async def indicators_page(
                 result = None
             if result is not None:
                 params_used = result.params
-                candle_q = select(MarketCandle).where(
-                    MarketCandle.security_id == security.id
+                candles = await load_daily_rows(
+                    session, MarketCandle, security.id,
+                    from_date=from_, till_date=to,
                 )
-                if from_ is not None:
-                    candle_q = candle_q.where(MarketCandle.trading_date >= from_)
-                if to is not None:
-                    candle_q = candle_q.where(MarketCandle.trading_date <= to)
-                candles = (
-                    await session.scalars(
-                        candle_q.order_by(MarketCandle.trading_date)
-                    )
-                ).all()
                 close_by_date = {c.trading_date: c.close for c in candles}
                 volume_by_date = {c.trading_date: c.volume for c in candles}
                 oi_by_date = {
@@ -1449,30 +1393,17 @@ async def security_page(
 
     chart_range = range if range in RANGE_OPTIONS else "1y"
     lookback_days = RANGE_OPTIONS[chart_range]
-    statement = (
-        select(MarketCandle)
-        .where(MarketCandle.security_id == security.id)
-        .order_by(MarketCandle.trading_date)
+    candles = await load_daily_rows(
+        session, MarketCandle, security.id,
+        from_date=date.today() - timedelta(days=lookback_days) if lookback_days is not None else None,
     )
-    if lookback_days is not None:
-        statement = statement.where(
-            MarketCandle.trading_date >= date.today() - timedelta(days=lookback_days)
-        )
-    candles = (await session.scalars(statement)).all()
     chart = _build_chart(candles)
 
     vp_days = vp_period if vp_period is not None else 60
-    vp_candles = (
-        await session.scalars(
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security.id,
-                MarketCandle.trading_date
-                >= date.today() - timedelta(days=max(vp_days * 2, 90)),
-            )
-            .order_by(MarketCandle.trading_date)
-        )
-    ).all()
+    vp_candles = await load_daily_rows(
+        session, MarketCandle, security.id,
+        from_date=date.today() - timedelta(days=max(vp_days * 2, 90)),
+    )
     vp = _build_volume_profile_view(
         calculate_volume_profile(vp_candles, params={"period": vp_days}).meta
     )

@@ -3,11 +3,13 @@
 from datetime import date, timedelta
 
 import pytest_asyncio
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.routes.indicators import calculate_indicator
 from app.db.connection import Base
-from app.db.models import MarketCandle, Security
+from app.db.models import MarketCandle, MarketOpenPosition, Security
+from app.market.candles import load_daily_rows
 
 
 @pytest_asyncio.fixture
@@ -127,3 +129,51 @@ async def _seed(session) -> None:
                 volume=1000,
             )
         )
+
+
+async def test_candle_range_and_sql_limit(session):
+    await _seed(session)
+    security = await session.scalar(select(Security))
+    start = date(2026, 1, 1)
+    session.add_all(
+        MarketCandle(security_id=security.id, trading_date=start + timedelta(days=i),
+                     close=None if i == 398 else i)
+        for i in range(60, 401)
+    )
+    await session.flush()
+    statements = []
+
+    @event.listens_for(session.bind.sync_engine, "before_cursor_execute")
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.upper())
+
+    end = start + timedelta(days=399)
+    rows = await load_daily_rows(
+        session, MarketCandle, security.id, from_date=start, till_date=end,
+        require_close=True, limit=300,
+    )
+    assert len(statements) == 1
+    assert "LIMIT" in statements[0] and "DESC" in statements[0]
+    assert [row.close for row in rows] == [*range(99, 398), 399]
+    rows = await load_daily_rows(
+        session, MarketCandle, security.id, from_date=end - timedelta(days=1), till_date=end,
+    )
+    assert [row.close for row in rows] == [None, 399]
+    assert "LIMIT" not in statements[-1]
+    assert not await load_daily_rows(session, MarketCandle, security.id, from_date=end, till_date=start)
+
+
+async def test_oi_limits_independent_histories(session):
+    await _seed(session)
+    security = await session.scalar(select(Security))
+    for day in (1, 3, 5):
+        session.add(MarketOpenPosition(
+            security_id=security.id, trading_date=date(2026, 1, day), open_position=day * 100,
+        ))
+    await session.flush()
+    result = await calculate_indicator(
+        "oi", ticker="TEST", from_=None, to=None, limit=2, client_groups=0,
+        oi_change_threshold_pct=None, price_change_threshold_pct=None, session=session,
+    )
+    assert [v["value"] for v in result["values"] if v["kind"] == "oi"] == [300, 500]
+    assert not result["signals"]
