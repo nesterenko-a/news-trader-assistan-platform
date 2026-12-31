@@ -10,12 +10,14 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
     Table,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy import UniqueConstraint
@@ -106,6 +108,11 @@ class Session(Base):
 
 class WatchlistItem(Base):
     __tablename__ = "watchlist"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "security_id", name="ix_watchlist_user_security"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
@@ -129,6 +136,11 @@ class UserFavorite(Base):
 
 class PortfolioPosition(Base):
     __tablename__ = "portfolio_positions"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "security_id", name="ix_portfolio_user_security"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
@@ -234,6 +246,11 @@ class BrokerSandboxAction(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "article_id", "security_id", name="ix_alerts_user_article_security"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
@@ -365,6 +382,15 @@ class Influence(Base):
 
 class GraphCandidate(Base):
     __tablename__ = "graph_candidates"
+    __table_args__ = (
+        Index(
+            "uq_graph_candidates_active_pair",
+            "from_entity_id", "to_entity_id", "direction", "kind",
+            unique=True,
+            postgresql_where=text("status IN ('needs_evidence', 'pending')"),
+            sqlite_where=text("status IN ('needs_evidence', 'pending')"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     from_entity_id: Mapped[int] = mapped_column(ForeignKey("entities.id"), index=True)
@@ -487,6 +513,11 @@ class EvidenceItem(Base):
 
 class MarketCandle(Base):
     __tablename__ = "market_candles"
+    __table_args__ = (
+        UniqueConstraint(
+            "security_id", "trading_date", name="ix_market_candles_security_date"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     security_id: Mapped[int] = mapped_column(ForeignKey("securities.id"), index=True)

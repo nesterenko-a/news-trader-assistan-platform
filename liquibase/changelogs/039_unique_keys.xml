@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.31.xsd">
+
+    <changeSet id="039-ensure-market_candles-unique" author="newstrader" dbms="postgresql">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="market_candles" indexName="ix_market_candles_security_date"/>
+            </not>
+        </preConditions>
+        <addUniqueConstraint tableName="market_candles" columnNames="security_id, trading_date" constraintName="ix_market_candles_security_date"/>
+    </changeSet>
+
+    <changeSet id="039-ensure-watchlist-unique" author="newstrader" dbms="postgresql">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="watchlist" indexName="ix_watchlist_user_security"/>
+            </not>
+        </preConditions>
+        <addUniqueConstraint tableName="watchlist" columnNames="user_id, security_id" constraintName="ix_watchlist_user_security"/>
+    </changeSet>
+
+    <changeSet id="039-ensure-portfolio_positions-unique" author="newstrader" dbms="postgresql">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="portfolio_positions" indexName="ix_portfolio_user_security"/>
+            </not>
+        </preConditions>
+        <addUniqueConstraint tableName="portfolio_positions" columnNames="user_id, security_id" constraintName="ix_portfolio_user_security"/>
+    </changeSet>
+
+    <changeSet id="039-ensure-alerts-unique" author="newstrader" dbms="postgresql">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="alerts" indexName="ix_alerts_user_article_security"/>
+            </not>
+        </preConditions>
+        <addUniqueConstraint tableName="alerts" columnNames="user_id, article_id, security_id" constraintName="ix_alerts_user_article_security"/>
+    </changeSet>
+
+    <changeSet id="039-ensure-graph_candidates-unique" author="newstrader" dbms="postgresql">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <indexExists tableName="graph_candidates" indexName="uq_graph_candidates_active_pair"/>
+            </not>
+        </preConditions>
+        <sql>CREATE UNIQUE INDEX uq_graph_candidates_active_pair ON graph_candidates (from_entity_id, to_entity_id, direction, kind) WHERE status IN ('needs_evidence', 'pending')</sql>
+    </changeSet>
+</databaseChangeLog>

@@ -44,4 +44,5 @@
     <include file="changelogs/036_broker_environment.xml" relativeToChangelogFile="true"/>
     <include file="changelogs/037_broker_sandbox_actions.xml" relativeToChangelogFile="true"/>
     <include file="changelogs/038_broker_cards.xml" relativeToChangelogFile="true"/>
+    <include file="changelogs/039_unique_keys.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>
