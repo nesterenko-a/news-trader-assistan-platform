@@ -4,9 +4,19 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
+from app.brokers.certificates import ROOT_CA
 from app.config import get_settings
 
 settings = get_settings()
+
+
+def iss_http_client(url: str, *, timeout: float) -> httpx.AsyncClient:
+    target = httpx.URL(url)
+    if target.scheme == "https" and target.host == "iss.moex.com" and target.port is None:
+        context = httpx.create_ssl_context()
+        context.load_verify_locations(cafile=ROOT_CA)
+        return httpx.AsyncClient(timeout=timeout, verify=context, follow_redirects=False)
+    return httpx.AsyncClient(timeout=timeout)
 
 
 def _cursor_total(data: dict, block: str = "history") -> int | None:
@@ -55,7 +65,7 @@ class MOEXClient:
             "iss.only": "marketdata",
             "marketdata.columns": "SECID,LAST,OPEN,HIGH,LOW,VOLUME",
         }
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with iss_http_client(url, timeout=15) as client:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             data = resp.json()
@@ -185,7 +195,7 @@ class MOEXClient:
         while True:
             params["start"] = str(start)
             params["limit"] = str(page_size)
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with iss_http_client(url, timeout=30) as client:
                 resp = await client.get(url, params=params)
                 resp.raise_for_status()
                 data = resp.json()
@@ -272,7 +282,7 @@ class MOEXClient:
         while True:
             params["start"] = str(start)
             params["limit"] = str(page_size)
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with iss_http_client(url, timeout=30) as client:
                 resp = await client.get(url, params=params)
                 resp.raise_for_status()
                 data = resp.json()
@@ -364,7 +374,7 @@ class MOEXClient:
         while True:
             params["start"] = str(start)
             params["limit"] = str(page_size)
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with iss_http_client(url, timeout=30) as client:
                 # MOEX ISS: троттлинг (302/429/5xx) и обрывы соединения (ReadError и др.)
                 resp = None
                 for attempt in range(6):

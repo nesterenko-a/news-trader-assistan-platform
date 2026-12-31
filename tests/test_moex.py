@@ -175,3 +175,45 @@ async def test_fetch_candles_re_raises_external_cancel(monkeypatch):
     except asyncio.CancelledError:
         raised = True
     assert raised
+
+
+def test_iss_tls_is_scoped_to_official_origin(monkeypatch):
+    import hashlib
+    import ssl
+
+    from app.brokers.certificates import ROOT_FINGERPRINT
+    from app.market import moex
+
+    monkeypatch.setattr(moex.httpx, "AsyncClient", lambda **options: options)
+    options = moex.iss_http_client("https://iss.moex.com:443/iss/", timeout=5)
+    assert options["follow_redirects"] is False
+    context = options["verify"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert ROOT_FINGERPRINT in {
+        hashlib.sha256(cert).hexdigest() for cert in context.get_ca_certs(binary_form=True)
+    }
+    for url in (
+        "http://iss.moex.com/iss",
+        "https://iss.moex.com:8443/iss",
+        "https://iss.moex.com.example.org/",
+        "https://iss.moex.com@example.org/",
+        "https://www.moex.com/",
+    ):
+        assert "verify" not in moex.iss_http_client(url, timeout=5)
+
+
+async def test_iss_monitor_does_not_follow_redirects(monkeypatch):
+    import httpx
+
+    from app.notices.monitor import check_moex
+
+    hosts = []
+
+    async def redirect(transport, request):
+        hosts.append(request.url.host)
+        return httpx.Response(302, headers={"Location": "https://example.org/"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", redirect)
+    assert await check_moex() == "MOEX ISS недоступен: HTTP 302"
+    assert hosts == ["iss.moex.com"]

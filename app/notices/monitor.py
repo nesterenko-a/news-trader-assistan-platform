@@ -7,6 +7,7 @@ from pathlib import Path
 
 from sqlalchemy import func, select, text
 
+from app.market.moex import iss_http_client
 from app.db.connection import SessionLocal
 from app.db.models import (
     Alert,
@@ -109,10 +110,8 @@ async def check_telegram() -> str | None:
 
 
 async def check_moex() -> str | None:
-    import httpx
-
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_HTTP, follow_redirects=True) as client:
+        async with iss_http_client(MOEX_CHECK_URL, timeout=TIMEOUT_HTTP) as client:
             response = await client.get(MOEX_CHECK_URL)
         if response.status_code != 200:
             return f"MOEX ISS недоступен: HTTP {response.status_code}"
