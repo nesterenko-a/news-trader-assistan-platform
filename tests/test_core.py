@@ -1771,3 +1771,31 @@ def test_pipeline_phase1_aux_tasks_filtered():
     )
     ph = _pipeline_phases(out_tg, "running")
     assert [t["state"] for t in ph[0]["tasks"]] == ["done", "done"]
+
+
+@pytest.mark.parametrize(("sentiment", "verdict", "score", "confidence", "horizon"), [
+    ("positive", "BUY", 0.63, 0.76, "medium"),
+    ("negative", "SELL", -0.511, 0.76, "medium"),
+    ("neutral", "HOLD", 0.0, 0.2, "short"),
+])
+async def test_strategy_reference(session, sentiment, verdict, score, confidence, horizon):
+    now = datetime(2026, 5, 4, 12, tzinfo=timezone.utc)
+    await seed_graph(session)
+    await _store_news(session, "https://example.org/strategy", "Аэрофлот", sentiment)
+    article = await session.scalar(select(Article))
+    article.published_at = now - timedelta(hours=2)
+    security = await session.scalar(select(Security).where(Security.ticker == "AFLT"))
+    for i in range(80):
+        price = 100 + i * 0.5 + i % 4
+        session.add(MarketCandle(
+            security_id=security.id, trading_date=now.date() - timedelta(days=79 - i),
+            open=price, high=price + 1, low=price - 1, close=price, volume=1000 + i,
+        ))
+    await session.commit()
+    result = await generate_strategy(session, "AFLT", as_of=now, persist=False, use_live_market=False)
+    assert result["strategy"] == {
+        "verdict": verdict, "net_score": score, "confidence": confidence, "horizon": horizon,
+        "levels": {"entry": None, "take_profit": None, "stop_loss": None},
+    }
+    assert [s["kind"] for s in result["signals"]] == ["direct", "vp", "trend", "sr", "atr", "adx"]
+    assert "strategy_id" not in result

@@ -15,20 +15,12 @@ from app.db.models import (
 )
 from app.strategy.weights import get_latest
 from app.graph.service import (
-    DIRECTION_SIGN,
-    STRENGTH_WEIGHT,
     find_influence_paths,
     security_entity_ids,
 )
-from app.market.indicators import rsi, sma, volatility
-from app.market.indicators.support_resistance import (
-    calculate_support_resistance,
-)
-from app.market.indicators.volume_profile import calculate_volume_profile
-from app.market.indicators.macd import calculate_macd
-from app.market.indicators.bollinger import calculate_bollinger
-from app.market.indicators.atr import calculate_atr
-from app.market.indicators.adx import calculate_adx
+from app.market.candles import load_daily_rows
+from app.market.indicators import rsi, sma
+from app.strategy.technical import apply_technical_factors
 from app.market.oi_data import latest_oi_signal, nearest_future
 
 DECAY_PER_HOUR = 0.0137
@@ -150,31 +142,10 @@ async def _build_counterarguments(
     return counterarguments, risks
 
 
-async def generate_strategy(
-    session: AsyncSession,
-    ticker: str,
-    as_of: datetime | None = None,
-    persist: bool = True,
-    use_live_market: bool = True,
-) -> dict:
-    now = as_of or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    security = await session.scalar(select(Security).where(Security.ticker == ticker))
-    if security is None:
-        raise ValueError(f"Бумага {ticker} не найдена")
-
+async def _news_signals(session: AsyncSession, security: Security, now: datetime) -> list[dict]:
     target_entity_ids = await security_entity_ids(session, security.id)
     if not target_entity_ids:
-        return _build_result(
-            security=security,
-            verdict="INSUFFICIENT_DATA",
-            confidence=0.0,
-            horizon="medium",
-            net_score=0.0,
-            signals=[],
-            quotes=None,
-        )
+        return []
 
     since = (now - timedelta(days=LOOKBACK_DAYS)).replace(microsecond=0)
     recent_articles = (
@@ -189,15 +160,7 @@ async def generate_strategy(
     ).all()
     article_ids = [a.id for a in recent_articles]
     if not article_ids:
-        return _build_result(
-            security=security,
-            verdict="INSUFFICIENT_DATA",
-            confidence=0.0,
-            horizon="medium",
-            net_score=0.0,
-            signals=[],
-            quotes=None,
-        )
+        return []
 
     article_entities = (
         await session.scalars(
@@ -272,19 +235,10 @@ async def generate_strategy(
                 "path_source_ref": best.source_ref,
             }
         )
+    return signals
 
-    if not signals:
-        return _build_result(
-            security=security,
-            verdict="INSUFFICIENT_DATA",
-            confidence=0.0,
-            horizon="medium",
-            net_score=0.0,
-            signals=[],
-            quotes=None,
-        )
 
-    weights_version, factors = await get_latest(session)
+def _weight_news(signals: list[dict], factors: dict) -> tuple[float, float]:
     news_factor = factors.get("news", 1.0)
     graph_factor = factors.get("graph", 1.0)
     for s in signals:
@@ -298,34 +252,40 @@ async def generate_strategy(
     negative = abs(sum(s["weight"] for s in signals if s["weight"] < 0))
     total = positive + negative
     agreement = abs(positive - negative) / total if total else 0.0
+    return net_score, agreement
 
+
+async def _live_adjustment(ticker: str, net_score: float) -> tuple[float, str | None, dict | None]:
     indicator_note = None
-    if use_live_market:
-        from app.market.moex import MOEXClient
+    from app.market.moex import MOEXClient
 
-        try:
-            quotes = await MOEXClient().fetch_quote(ticker)
-            closes = await MOEXClient().fetch_daily_closes(ticker)
-        except httpx.HTTPError:
-            # MOEX недоступен (офлайн/таймаут) — стратегия строится без
-            # рыночных сигналов (RSI/SMA), страница не отдаёт 500.
-            quotes = None
-            closes = []
-
-        if quotes and closes:
-            rsi_value = rsi(closes)
-            ma20 = sma(closes, 20)
-            if rsi_value is not None and rsi_value > 70 and net_score > 0:
-                net_score *= 0.5
-                indicator_note = f"RSI={rsi_value:.0f} — зона перекупленности, сигнал ослаблен"
-            elif rsi_value is not None and rsi_value < 30 and net_score < 0:
-                net_score *= 0.5
-                indicator_note = f"RSI={rsi_value:.0f} — зона перепроданности, сигнал ослаблен"
-            elif ma20 is not None and quotes["price"] < ma20:
-                net_score *= 0.9
-    else:
+    try:
+        quotes = await MOEXClient().fetch_quote(ticker)
+        closes = await MOEXClient().fetch_daily_closes(ticker)
+    except httpx.HTTPError:
+        # MOEX недоступен (офлайн/таймаут) — стратегия строится без
+        # рыночных сигналов (RSI/SMA), страница не отдаёт 500.
         quotes = None
+        closes = []
 
+    if quotes and closes:
+        rsi_value = rsi(closes)
+        ma20 = sma(closes, 20)
+        if rsi_value is not None and rsi_value > 70 and net_score > 0:
+            net_score *= 0.5
+            indicator_note = f"RSI={rsi_value:.0f} — зона перекупленности, сигнал ослаблен"
+        elif rsi_value is not None and rsi_value < 30 and net_score < 0:
+            net_score *= 0.5
+            indicator_note = f"RSI={rsi_value:.0f} — зона перепроданности, сигнал ослаблен"
+        elif ma20 is not None and quotes["price"] < ma20:
+            net_score *= 0.9
+    return net_score, indicator_note, quotes
+
+
+async def _apply_open_interest(
+    session: AsyncSession, security: Security, now: datetime, signals: list[dict],
+    net_score: float, indicator_note: str | None,
+) -> tuple[float, str | None, dict | None]:
     oi_signal = None
     oi_future = None
     if security.security_type == "futures":
@@ -368,249 +328,10 @@ async def generate_strategy(
                 "weight": 0.0,
             }
         )
+    return net_score, indicator_note, oi_signal
 
-    vp_candles = (
-        await session.scalars(
-            select(MarketCandle)
-            .where(
-                MarketCandle.security_id == security.id,
-                MarketCandle.trading_date <= now.date(),
-            )
-            .order_by(MarketCandle.trading_date)
-        )
-    ).all()
-    vp_meta = calculate_volume_profile(
-        vp_candles, params={"period": 60}
-    ).meta
-    if vp_meta.get("nodes"):
-        signals.append(
-            {
-                "entity": "Профиль объёма",
-                "snippet": "",
-                "url": "",
-                "sentiment": "neutral",
-                "kind": "vp",
-                "path": [
-                    f"POC {vp_meta['poc']:.2f} · "
-                    f"Value Area {vp_meta['val']:.2f}–{vp_meta['vah']:.2f}"
-                ],
-                "weight": 0.0,
-            }
-        )
-        last_close = vp_candles[-1].close if vp_candles else None
-        if last_close is not None:
-            vah, val = vp_meta["vah"], vp_meta["val"]
-            if last_close > vah and net_score > 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {last_close:.2f} выше Value Area (VAH={vah:.2f}) — "
-                    f"перекупленность по профилю объёма"
-                    if not indicator_note
-                    else f"{indicator_note}; цена выше Value Area (VAH={vah:.2f}) — перекупленность"
-                )
-            elif last_close < val and net_score < 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {last_close:.2f} ниже Value Area (VAL={val:.2f}) — "
-                    f"перепроданность по профилю объёма"
-                    if not indicator_note
-                    else f"{indicator_note}; цена ниже Value Area (VAL={val:.2f}) — перепроданность"
-                )
 
-    # MACD: направление тренда как техсигнал (шаг 5 ТЗ §8.2).
-    # Порог 40 свечей: при дефолтных параметрах 12/26/9 минимум 35 свечей
-    # (первые MACD на 26-й свече, signal-EMA требует ещё 9); 40 — с запасом.
-    trend_candles = [c for c in vp_candles if c.close is not None][-200:]
-    if len(trend_candles) >= 40:
-        macd_meta = calculate_macd(trend_candles).meta
-        trend = macd_meta.get("trend")
-        if trend in ("up", "down"):
-            signals.append(
-                {
-                    "entity": "MACD (тренд)",
-                    "snippet": "",
-                    "url": "",
-                    "sentiment": "positive" if trend == "up" else "negative",
-                    "kind": "trend",
-                    "path": [
-                        "MACD "
-                        + ("> signal — тренд вверх" if trend == "up" else "< signal — тренд вниз")
-                    ],
-                    "weight": 0.0,
-                }
-            )
-            if trend == "down" and net_score > 0:
-                net_score *= 0.9
-                indicator_note = (
-                    "тренд по MACD вниз — сигнал ослаблен"
-                    if not indicator_note
-                    else f"{indicator_note}; тренд по MACD вниз — сигнал ослаблен"
-                )
-            elif trend == "up" and net_score < 0:
-                net_score *= 0.9
-                indicator_note = (
-                    "тренд по MACD вверх — сигнал ослаблен"
-                    if not indicator_note
-                    else f"{indicator_note}; тренд по MACD вверх — сигнал ослаблен"
-                )
-
-    # Поддержка/сопротивление: уровни как информирующий сигнал и
-    # сдерживающий фактор «цена у уровня» (ТЗ §8.11).
-    sr_meta = calculate_support_resistance(
-        trend_candles, params={"window": 20}
-    ).meta
-    sr_levels = sr_meta.get("levels") or []
-    if sr_levels:
-        signals.append(
-            {
-                "entity": "Уровни S/R",
-                "snippet": "",
-                "url": "",
-                "sentiment": "neutral",
-                "kind": "sr",
-                "path": [
-                    " · ".join(
-                        f"{'R' if lv['kind'] == 'resistance' else 'S'}{lv['price']:.2f}"
-                        for lv in sr_levels[:4]
-                    )
-                ],
-                "weight": 0.0,
-            }
-        )
-        last_close = trend_candles[-1].close if trend_candles else None
-        if last_close is not None:
-            tol = max(0.25 * sr_meta.get("atr", 0.0), last_close * 0.01)
-            near_res = next(
-                (
-                    lv
-                    for lv in sr_levels
-                    if lv["kind"] == "resistance"
-                    and abs(lv["price"] - last_close) <= tol
-                ),
-                None,
-            )
-            near_sup = next(
-                (
-                    lv
-                    for lv in sr_levels
-                    if lv["kind"] == "support"
-                    and abs(lv["price"] - last_close) <= tol
-                ),
-                None,
-            )
-            if near_res and net_score > 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {last_close:.2f} у сопротивления "
-                    f"{near_res['price']:.2f} — сигнал ослаблен"
-                    if not indicator_note
-                    else (
-                        f"{indicator_note}; цена у сопротивления "
-                        f"{near_res['price']:.2f} — сигнал ослаблен"
-                    )
-                )
-            elif near_sup and net_score < 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {last_close:.2f} у поддержки "
-                    f"{near_sup['price']:.2f} — сигнал ослаблен"
-                    if not indicator_note
-                    else (
-                        f"{indicator_note}; цена у поддержки "
-                        f"{near_sup['price']:.2f} — сигнал ослаблен"
-                    )
-                )
-
-    # Полосы Боллинджера: цена за upper/lower как зоны перекупленности/
-    # перепроданности (сдерживающий фактор, аналогично RSI/VP; ТЗ §8.3).
-    bb_meta = calculate_bollinger(trend_candles, params={"period": 20, "k": 2}).meta
-    bb_close = bb_meta.get("last_close")
-    bb_upper = bb_meta.get("latest_upper")
-    bb_lower = bb_meta.get("latest_lower")
-    bb_zone = bb_meta.get("zone")
-    if bb_close is not None and bb_upper is not None and bb_lower is not None:
-        if bb_zone in ("upper", "lower"):
-            signals.append(
-                {
-                    "entity": "Полосы Боллинджера",
-                    "snippet": "",
-                    "url": "",
-                    "sentiment": "negative" if bb_zone == "upper" else "positive",
-                    "kind": "bollinger",
-                    "path": [
-                        f"цена {bb_close:.2f} за {'верхней' if bb_zone == 'upper' else 'нижней'} "
-                        f"полосой ({bb_upper:.2f}/{bb_lower:.2f})"
-                    ],
-                    "weight": 0.0,
-                }
-            )
-            if bb_zone == "upper" and net_score > 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {bb_close:.2f} выше верхней полосы Боллинджера — перекупленность"
-                    if not indicator_note
-                    else f"{indicator_note}; цена выше верхней полосы — перекупленность"
-                )
-            elif bb_zone == "lower" and net_score < 0:
-                net_score *= 0.9
-                indicator_note = (
-                    f"цена {bb_close:.2f} ниже нижней полосы Боллинджера — перепроданность"
-                    if not indicator_note
-                    else f"{indicator_note}; цена ниже нижней полосы — перепроданность"
-                )
-
-    # ATR: контекст волатильности как информационный сигнал (ТЗ §8.8).
-    atr_meta = calculate_atr(trend_candles, params={"period": 14}).meta
-    if atr_meta.get("latest_atr") is not None and atr_meta.get("atr_pct") is not None:
-        signals.append(
-            {
-                "entity": "ATR (волатильность)",
-                "snippet": "",
-                "url": "",
-                "sentiment": "neutral",
-                "kind": "atr",
-                "path": [
-                    f"ATR {atr_meta['latest_atr']:.2f} · "
-                    f"{atr_meta['atr_pct']:.2f}% от цены"
-                ],
-                "weight": 0.0,
-            }
-        )
-
-    # ADX/DI: сила тренда как фильтр — при противоречии знаку net_score
-    # ослабляем сигнал (ТЗ §8.10).
-    adx_meta = calculate_adx(trend_candles, params={"period": 14}).meta
-    plus_di = adx_meta.get("latest_plus_di")
-    minus_di = adx_meta.get("latest_minus_di")
-    if (
-        adx_meta.get("state") == "trend"
-        and adx_meta.get("latest_adx") is not None
-        and plus_di is not None
-        and minus_di is not None
-    ):
-        di_up = plus_di > minus_di
-        signals.append(
-            {
-                "entity": "ADX (сила тренда)",
-                "snippet": "",
-                "url": "",
-                "sentiment": "positive" if di_up else "negative",
-                "kind": "adx",
-                "path": [
-                    f"ADX {adx_meta['latest_adx']:.0f} · "
-                    f"{'+DI выше −DI' if di_up else '−DI выше +DI'}"
-                ],
-                "weight": 0.0,
-            }
-        )
-        if (di_up and net_score < 0) or (not di_up and net_score > 0):
-            net_score *= 0.9
-            indicator_note = (
-                "сильный тренд по ADX против сигнала — ослаблен"
-                if not indicator_note
-                else f"{indicator_note}; сильный тренд по ADX против сигнала — ослаблен"
-            )
-
+def _decision(signals: list[dict], net_score: float, agreement: float) -> tuple[str, str, float]:
     weighted = [s for s in signals if s["weight"] != 0]
     coverage = min(len(weighted) / 5.0, 1.0)
     confidence = max(0.0, min(0.95, agreement * 0.5 + coverage * 0.3 + 0.2))
@@ -618,6 +339,123 @@ async def generate_strategy(
     if verdict != "HOLD" and confidence < MIN_CONFIDENCE_FOR_VERDICT:
         verdict = "HOLD"
     horizon = _horizon_for_score(net_score)
+    return verdict, horizon, confidence
+
+
+async def _save_strategy(
+    session: AsyncSession, security: Security, result: dict, confidence: float,
+) -> int:
+    signals = result["signals"]
+    counterarguments = result["counterarguments"]
+    verdict = result["strategy"]["verdict"]
+    horizon = result["strategy"]["horizon"]
+    weights_version = result["weights_version"]
+    model_version = (
+        f"mvp-0.1-w{weights_version}" if weights_version else "mvp-0.1"
+    )
+    strategy = Strategy(
+        security_id=security.id,
+        verdict=verdict,
+        horizon=horizon,
+        confidence=_confidence_label(confidence),
+        entry_price=result["strategy"]["levels"]["entry"],
+        take_profit=result["strategy"]["levels"]["take_profit"],
+        stop_loss=result["strategy"]["levels"]["stop_loss"],
+        model_version=model_version,
+        rationale_summary=result["rationale_summary"],
+    )
+    session.add(strategy)
+    await session.flush()
+
+    for s in signals[:10]:
+        if not s["weight"]:
+            # Нулевой вес: информационные (oi, vp, trend, sr, bollinger,
+            # atr, adx) и новостные с нулевым влиянием — в калибровке
+            # весов не участвуют, в evidence не сохраняются (иначе шум).
+            continue
+        session.add(
+            EvidenceItem(
+                strategy_id=strategy.id,
+                kind="news_fact" if s["kind"] == "direct" else "graph_path",
+                quote=s["snippet"],
+                url=s["url"],
+                graph_path=s["path"] if s["kind"] == "indirect" else [],
+                weight=round(s["weight"], 4),
+            )
+        )
+
+    # Научные/аналитические обоснования (FR-05-08): ссылки, которыми
+    # подкреплены цепочки влияния. По одной на уникальную ссылку.
+    research_done = set()
+    for s in signals:
+        ref = s.get("path_source_ref") or ""
+        if not ref or ref == "curated" or ref in research_done:
+            continue
+        research_done.add(ref)
+        session.add(
+            EvidenceItem(
+                strategy_id=strategy.id,
+                kind="research",
+                quote=f"Цепочка влияния: {' → '.join(s['path'])}",
+                url=ref,
+                graph_path=s["path"],
+                weight=0.0,
+            )
+        )
+
+    for ca in counterarguments:
+        if ca["text"]:
+            session.add(
+                EvidenceItem(
+                    strategy_id=strategy.id,
+                    kind="counterargument",
+                    quote=ca["text"],
+                    weight=round(ca["weight"], 4),
+                )
+            )
+
+    await session.commit()
+    return strategy.id
+
+
+async def generate_strategy(
+    session: AsyncSession,
+    ticker: str,
+    as_of: datetime | None = None,
+    persist: bool = True,
+    use_live_market: bool = True,
+) -> dict:
+    now = as_of or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    security = await session.scalar(select(Security).where(Security.ticker == ticker))
+    if security is None:
+        raise ValueError(f"Бумага {ticker} не найдена")
+
+    signals = await _news_signals(session, security, now)
+    if not signals:
+        return _build_result(
+            security=security,
+            verdict="INSUFFICIENT_DATA",
+            confidence=0.0,
+            horizon="medium",
+            net_score=0.0,
+            signals=[],
+            quotes=None,
+        )
+
+    weights_version, factors = await get_latest(session)
+    net_score, agreement = _weight_news(signals, factors)
+    indicator_note = None
+    quotes = None
+    if use_live_market:
+        net_score, indicator_note, quotes = await _live_adjustment(ticker, net_score)
+    net_score, indicator_note, oi_signal = await _apply_open_interest(
+        session, security, now, signals, net_score, indicator_note
+    )
+    candles = await load_daily_rows(session, MarketCandle, security.id, till_date=now.date())
+    net_score, indicator_note = apply_technical_factors(candles, signals, net_score, indicator_note)
+    verdict, horizon, confidence = _decision(signals, net_score, agreement)
 
     counterarguments, risks = await _build_counterarguments(
         session, signals, verdict, indicator_note, oi_signal=oi_signal
@@ -645,72 +483,7 @@ async def generate_strategy(
     result["weights_version"] = weights_version
 
     if persist:
-        model_version = (
-            f"mvp-0.1-w{weights_version}" if weights_version else "mvp-0.1"
-        )
-        strategy = Strategy(
-            security_id=security.id,
-            verdict=verdict,
-            horizon=horizon,
-            confidence=_confidence_label(confidence),
-            entry_price=result["strategy"]["levels"]["entry"],
-            take_profit=result["strategy"]["levels"]["take_profit"],
-            stop_loss=result["strategy"]["levels"]["stop_loss"],
-            model_version=model_version,
-            rationale_summary=result["rationale_summary"],
-        )
-        session.add(strategy)
-        await session.flush()
-
-        for s in signals[:10]:
-            if not s["weight"]:
-                # Нулевой вес: информационные (oi, vp, trend, sr, bollinger,
-                # atr, adx) и новостные с нулевым влиянием — в калибровке
-                # весов не участвуют, в evidence не сохраняются (иначе шум).
-                continue
-            session.add(
-                EvidenceItem(
-                    strategy_id=strategy.id,
-                    kind="news_fact" if s["kind"] == "direct" else "graph_path",
-                    quote=s["snippet"],
-                    url=s["url"],
-                    graph_path=s["path"] if s["kind"] == "indirect" else [],
-                    weight=round(s["weight"], 4),
-                )
-            )
-
-        # Научные/аналитические обоснования (FR-05-08): ссылки, которыми
-        # подкреплены цепочки влияния. По одной на уникальную ссылку.
-        research_done = set()
-        for s in signals:
-            ref = s.get("path_source_ref") or ""
-            if not ref or ref == "curated" or ref in research_done:
-                continue
-            research_done.add(ref)
-            session.add(
-                EvidenceItem(
-                    strategy_id=strategy.id,
-                    kind="research",
-                    quote=f"Цепочка влияния: {' → '.join(s['path'])}",
-                    url=ref,
-                    graph_path=s["path"],
-                    weight=0.0,
-                )
-            )
-
-        for ca in counterarguments:
-            if ca["text"]:
-                session.add(
-                    EvidenceItem(
-                        strategy_id=strategy.id,
-                        kind="counterargument",
-                        quote=ca["text"],
-                        weight=round(ca["weight"], 4),
-                    )
-                )
-
-        await session.commit()
-        result["strategy_id"] = strategy.id
+        result["strategy_id"] = await _save_strategy(session, security, result, confidence)
     # Научные/аналитические обоснования цепочек (FR-05-08) — уникальные ссылки.
     research = []
     for s in signals:
