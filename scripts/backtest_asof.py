@@ -26,8 +26,8 @@ class VerdictResult:
     correct: bool | None
 
 
-async def _load_bars(session: AsyncSession, security_id: int) -> list[tuple[date, float]]:
-    rows = await load_daily_rows(session, MarketCandle, security_id, require_close=True)
+async def _load_bars(session: AsyncSession, security_id: int, start: date) -> list[tuple[date, float]]:
+    rows = await load_daily_rows(session, MarketCandle, security_id, from_date=start, require_close=True)
     return [(r.trading_date, r.close) for r in rows]
 
 
@@ -57,11 +57,11 @@ async def backtest_ticker(
     security = await session.scalar(select(Security).where(Security.ticker == ticker))
     if security is None:
         return []
-    bars = await _load_bars(session, security.id)
+    bars = await _load_bars(session, security.id, start)
     results: list[VerdictResult] = []
     for i, (bar_date, close) in enumerate(bars):
-        if bar_date < start or bar_date > end:
-            continue
+        if bar_date > end:
+            break
         if i % step_days != 0:
             continue
         exit_index = i + horizon

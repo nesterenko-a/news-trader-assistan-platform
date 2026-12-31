@@ -3018,14 +3018,16 @@
                 {
                   "type": "integer",
                   "maximum": 500,
-                  "minimum": 10
+                  "minimum": 1
                 },
                 {
                   "type": "null"
                 }
               ],
+              "description": "Минимум 1 для basis, 10 для остальных индикаторов",
               "title": "Window"
-            }
+            },
+            "description": "Минимум 1 для basis, 10 для остальных индикаторов"
           },
           {
             "name": "fractal_k",

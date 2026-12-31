@@ -2,7 +2,9 @@
 
 from datetime import date, timedelta
 
+import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -10,6 +12,7 @@ from app.api.routes.indicators import calculate_indicator
 from app.db.connection import Base
 from app.db.models import MarketCandle, MarketOpenPosition, Security
 from app.market.candles import load_daily_rows
+from app.market.indicators.basis_service import basis_for_ticker
 
 
 @pytest_asyncio.fixture
@@ -177,3 +180,22 @@ async def test_oi_limits_independent_histories(session):
     )
     assert [v["value"] for v in result["values"] if v["kind"] == "oi"] == [300, 500]
     assert not result["signals"]
+
+
+async def test_basis_window_and_historical_cutoff(session):
+    spot = Security(ticker="TEST", name="T", security_type="stock")
+    future = Security(ticker="TESTF", name="TF", security_type="futures", assetcode="TEST")
+    session.add_all([spot, future])
+    await session.flush()
+    cutoff = date(2020, 1, 1)
+    for day in (cutoff - timedelta(days=121), cutoff, cutoff + timedelta(days=1)):
+        for security, price in ((spot, 100), (future, 102)):
+            session.add(MarketCandle(security_id=security.id, trading_date=day, close=price))
+    await session.commit()
+
+    basis = await basis_for_ticker(session, "TESTF", as_of=cutoff)
+    assert [(v.date, v.value) for v in basis.values] == [(cutoff, 2.0)]
+    await calculate_indicator("basis", ticker="TESTF", window=5, session=session)
+    with pytest.raises(HTTPException) as error:
+        await calculate_indicator("support_resistance", ticker="TEST", window=5, session=session)
+    assert error.value.status_code == 422

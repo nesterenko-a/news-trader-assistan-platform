@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.31.xsd">
+
+    <changeSet id="041-verify-unique-keys" author="newstrader" dbms="postgresql">
+        <sql splitStatements="false"><![CDATA[
+DO $verify$
+DECLARE
+    expected record;
+    active_filter text;
+BEGIN
+    CREATE TEMP TABLE expected_candidates ON COMMIT DROP AS
+        SELECT status FROM graph_candidates WITH NO DATA;
+    CREATE INDEX expected_active_filter ON expected_candidates (status)
+        WHERE status IN ('needs_evidence', 'pending');
+    SELECT pg_get_expr(indpred, indrelid) INTO STRICT active_filter
+        FROM pg_index WHERE indexrelid = 'pg_temp.expected_active_filter'::regclass;
+
+    FOR expected IN SELECT * FROM (VALUES
+        ('market_candles', 'ix_market_candles_security_date', ARRAY['security_id','trading_date'], NULL),
+        ('watchlist', 'ix_watchlist_user_security', ARRAY['user_id','security_id'], NULL),
+        ('portfolio_positions', 'ix_portfolio_user_security', ARRAY['user_id','security_id'], NULL),
+        ('alerts', 'ix_alerts_user_article_security', ARRAY['user_id','article_id','security_id'], NULL),
+        ('graph_candidates', 'uq_graph_candidates_active_pair',
+            ARRAY['from_entity_id','to_entity_id','direction','kind'], active_filter)
+    ) AS keys(table_name, index_name, columns, predicate)
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_index i
+            WHERE i.indrelid = to_regclass(expected.table_name)
+              AND i.indexrelid = to_regclass(expected.index_name)
+              AND i.indisunique AND i.indisvalid AND i.indisready
+              AND pg_get_expr(i.indpred, i.indrelid) IS NOT DISTINCT FROM expected.predicate
+              AND ARRAY(SELECT pg_get_indexdef(i.indexrelid, n, true)
+                        FROM generate_series(1, i.indnkeyatts) n) = expected.columns
+        ) THEN
+            RAISE EXCEPTION 'Проверьте уникальный индекс % таблицы % и повторите миграцию',
+                expected.index_name, expected.table_name;
+        END IF;
+    END LOOP;
+END $verify$;
+        ]]></sql>
+        <rollback><sql>SELECT 1</sql></rollback>
+    </changeSet>
+</databaseChangeLog>

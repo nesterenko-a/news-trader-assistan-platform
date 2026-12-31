@@ -185,6 +185,7 @@ async def test_oil_news_hits_aviation_and_oil_company(session, monkeypatch):
     await _store_news(session, "http://test.ru/oil", "Нефть", "positive")
     await session.commit()
 
+    session.sync_session.expire_on_commit = True
     aero_result = await generate_strategy(session, "AFLT")
     assert aero_result["strategy"]["verdict"] == "SELL"
     assert aero_result["strategy_id"] is not None
@@ -1088,6 +1089,13 @@ async def test_backtest_asof_ticker(session):
     assert all(r.verdict == "BUY" for r in results)
     assert all(r.correct is True for r in results)
     assert all(r.forward_return is not None and r.forward_return > 0 for r in results)
+
+    session.add(MarketCandle(security_id=aflt.id, trading_date=date(2026, 1, 2), close=99.0))
+    await session.commit()
+    stepped = await backtest_ticker(
+        session, "AFLT", date(2026, 1, 3), date(2026, 1, 10), horizon=2, step_days=2
+    )
+    assert [r.as_of for r in stepped] == [r.as_of for r in results[::2]]
 
     report = build_report(results, 2)
     joined = "\n".join(report)

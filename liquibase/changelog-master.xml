@@ -46,4 +46,5 @@
     <include file="changelogs/038_broker_cards.xml" relativeToChangelogFile="true"/>
     <include file="changelogs/039_unique_keys.xml" relativeToChangelogFile="true"/>
     <include file="changelogs/040_required_columns.xml" relativeToChangelogFile="true"/>
+    <include file="changelogs/041_verify_unique_keys.xml" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -1,5 +1,6 @@
 import time
 from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -157,13 +158,17 @@ async def calculate_indicator(
     slow: int | None = Query(None, ge=3, le=500),
     signal: int | None = Query(None, ge=2, le=100),
     k: float | None = Query(None, gt=0, le=5),
-    window: int | None = Query(None, ge=10, le=500),
+    window: Annotated[
+        int | None, Query(ge=1, le=500, description="Минимум 1 для basis, 10 для остальных индикаторов")
+    ] = None,
     fractal_k: int | None = Query(None, ge=1, le=10),
     min_touches: int | None = Query(None, ge=1, le=20),
     cluster_tolerance_atr: float | None = Query(None, gt=0, le=1),
     client_groups: int | None = Query(None, ge=0, le=1),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    if name != "basis" and window is not None and window < 10:
+        raise HTTPException(status_code=422, detail="Минимальное окно для этого индикатора — 10")
     if name not in REGISTRY:
         raise HTTPException(status_code=404, detail="Индикатор не найден")
 

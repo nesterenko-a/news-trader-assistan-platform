@@ -20,10 +20,10 @@ from app.market.indicators.base import IndicatorResult
 from app.market.oi_data import nearest_future
 
 
-async def _load_closes(session, security_id: int, days: int) -> list[tuple[date, float]]:
+async def _load_closes(session, security_id: int, days: int, as_of: date) -> list[tuple[date, float]]:
     rows = await load_daily_rows(
         session, MarketCandle, security_id,
-        from_date=date.today() - timedelta(days=days), require_close=True,
+        from_date=as_of - timedelta(days=days), till_date=as_of, require_close=True,
     )
     return [(c.trading_date, c.close) for c in rows]
 
@@ -73,8 +73,8 @@ async def basis_for_ticker(
             meta={"note": "спот не найден", "state": "no_spot"},
         )
 
-    future_prices = await _load_closes(session, future.id, days)
-    spot_prices = await _load_closes(session, spot.id, days)
+    future_prices = await _load_closes(session, future.id, days, as_of)
+    spot_prices = await _load_closes(session, spot.id, days, as_of)
     return calculate_basis(future_prices, spot_prices, params=params)
 
 

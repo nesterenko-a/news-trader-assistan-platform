@@ -366,6 +366,7 @@ async def _save_strategy(
     )
     session.add(strategy)
     await session.flush()
+    strategy_id = strategy.id
 
     for s in signals[:10]:
         if not s["weight"]:
@@ -375,7 +376,7 @@ async def _save_strategy(
             continue
         session.add(
             EvidenceItem(
-                strategy_id=strategy.id,
+                strategy_id=strategy_id,
                 kind="news_fact" if s["kind"] == "direct" else "graph_path",
                 quote=s["snippet"],
                 url=s["url"],
@@ -394,7 +395,7 @@ async def _save_strategy(
         research_done.add(ref)
         session.add(
             EvidenceItem(
-                strategy_id=strategy.id,
+                strategy_id=strategy_id,
                 kind="research",
                 quote=f"Цепочка влияния: {' → '.join(s['path'])}",
                 url=ref,
@@ -407,7 +408,7 @@ async def _save_strategy(
         if ca["text"]:
             session.add(
                 EvidenceItem(
-                    strategy_id=strategy.id,
+                    strategy_id=strategy_id,
                     kind="counterargument",
                     quote=ca["text"],
                     weight=round(ca["weight"], 4),
@@ -415,7 +416,7 @@ async def _save_strategy(
             )
 
     await session.commit()
-    return strategy.id
+    return strategy_id
 
 
 async def generate_strategy(

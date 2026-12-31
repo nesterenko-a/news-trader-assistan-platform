@@ -1,6 +1,6 @@
 # 19. Биржевые индикаторы — модули, ТЗ и roadmap
 
-**Статус:** утверждено v1.31 (динамика нетто и число лиц по направлениям OI)
+**Статус:** утверждено v1.32 (исторический базис)
 **Система:** NewsTrader Assistant
 **Связанные документы:** [04-functional-requirements.md](./04-functional-requirements.md) (FR-04-02), [07-data-model.md](./07-data-model.md) (`MarketCandle`), [09-strategy-engine.md](./09-strategy-engine.md), [10-api-specification.md](./10-api-specification.md), [12-roadmap.md](./12-roadmap.md), [14-web-interface.md](./14-web-interface.md), [17-quickstart.md](./17-quickstart.md)
 
@@ -549,7 +549,7 @@ class IndicatorResult:
 
 **Формула:** для ближайшего действующего контракта (`oi_data.nearest_future`) и спота: `basis = F_close − S_close` (рубли), `basis_pct = (F − S) / S × 100`; ряд по датам (согласование по торговым датам спота и фьючерса).
 
-**Параметры:** без параметров (используется последний доступный контракт на тикер).
+**Параметры:** `window` задаёт окно изменения абсолютного базиса, по умолчанию 5. Для акции выбирается ближайший фьючерс на дату расчёта. В историческом расчёте обе серии ограничены датой `as_of` включительно.
 
 **Сигналы:** `contango` (F > S), `backwardation` (F < S), `widening` / `narrowing` (изменение |basis| за окно).
 

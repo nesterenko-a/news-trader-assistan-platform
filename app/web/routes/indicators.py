@@ -1,6 +1,7 @@
 from datetime import date, timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,7 +73,9 @@ async def indicators_page(
     fast: int | None = Query(None, ge=2, le=500),
     slow: int | None = Query(None, ge=3, le=500),
     signal: int | None = Query(None, ge=2, le=100),
-    sr_window: int | None = Query(None, ge=10, le=500),
+    sr_window: Annotated[
+        int | None, Query(ge=1, le=500, description="Минимум 1 для basis, 10 для остальных индикаторов")
+    ] = None,
     bb_period: int | None = Query(None, ge=5, le=500),
     bb_k: float | None = Query(None, gt=0, le=5),
     atr_period: int | None = Query(None, ge=2, le=500),
@@ -81,6 +84,8 @@ async def indicators_page(
     session: AsyncSession = Depends(get_session),
 ):
     """Страница индикаторов: каталог из реестра (OI, Volume Profile, ...)."""
+    if name != "basis" and sr_window is not None and sr_window < 10:
+        raise HTTPException(status_code=422, detail="Минимальное окно для этого индикатора — 10")
     raw_from = from_.isoformat() if isinstance(from_, date) else (from_ or "").strip()
     raw_to = to.isoformat() if isinstance(to, date) else (to or "").strip()
     period_error = ""

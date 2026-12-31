@@ -196,6 +196,11 @@ test.describe("Публичные страницы", () => {
     await page.locator('#indicator-outline-links a', { hasText: 'Как читать сигналы' }).click();
     await expect(guide).toHaveAttribute("open", "");
     await page.goto("/indicators?name=basis&ticker=SBER");
+    const windowInput = page.locator('input[name="sr_window"]');
+    await expect(windowInput).toHaveValue("5");
+    await page.getByRole("button", { name: "Показать", exact: true }).click();
+    await expect(page).toHaveURL(/sr_window=5/);
+    await expect(windowInput).toHaveValue("5");
     await expect(page).toHaveTitle(/Индикаторы/);
   });
 
