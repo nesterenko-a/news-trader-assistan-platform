@@ -30,3 +30,13 @@ test("RSI учитывает границы истории свечей", async 
   await expect(page.getByText(/^RSI=\d.*состояние=/)).toHaveCount(0);
   await expect(page.locator('input[name="ticker"]').first()).toHaveValue("SBER");
 });
+
+test("При отсутствии OI веб показывает причину, API возвращает 400", async ({ page }) => {
+  const query = "ticker=SBER&from=2000-01-01&to=2000-01-02";
+  const response = await page.request.get("/v1/indicators/oi?" + query);
+  expect(response.status()).toBe(400);
+  const { detail } = await response.json();
+  expect(detail).toContain("Нет данных по открытым позициям");
+  await page.goto("/indicators?name=oi&" + query);
+  await expect(page.getByText(detail, { exact: true })).toBeVisible();
+});

@@ -1,10 +1,12 @@
 from datetime import date
 
 from app.db.models import Security
-from app.web.router import (
+from app.web.charts import (
     _build_change_bars,
     _build_dual_chart,
     _build_volume_bars,
+)
+from app.web.router import (
     _effective_sectors,
     _filter_securities,
 )

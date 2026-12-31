@@ -4,11 +4,12 @@ from datetime import date, timedelta
 
 from fastapi import Request
 import pytest_asyncio
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db.connection import Base
-from app.db.models import MarketCandle, Security
-from app.web.router import indicators_page
+from app.db.models import MarketCandle, MarketOpenPosition, Security
+from app.web.routes.indicators import indicators_page
 
 
 @pytest_asyncio.fixture
@@ -136,3 +137,26 @@ async def test_indicators_bollinger_unknown_ticker(session):
     )
     html = resp.body.decode()
     assert "Бумага не найдена" in html
+
+
+async def test_oi_chart_reuses_candles(session):
+    await _seed(session)
+    security = await session.scalar(select(Security))
+    session.add_all(
+        MarketOpenPosition(security_id=security.id, trading_date=date(2026, 1, day), open_position=100 + day)
+        for day in (1, 2, 3)
+    )
+    await session.commit()
+    queries = []
+
+    @event.listens_for(session.bind.sync_engine, "before_cursor_execute")
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "FROM market_candles" in statement:
+            queries.append(statement)
+
+    response = await indicators_page(
+        _request("oi"), name="oi", ticker="TEST", from_=date(2026, 1, 1),
+        to=date(2026, 1, 3), oi_change_threshold_pct=None, session=session,
+    )
+    assert response.context["chart_oi"]
+    assert len(queries) == 1

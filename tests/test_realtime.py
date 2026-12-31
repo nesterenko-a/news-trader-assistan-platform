@@ -20,7 +20,8 @@ from app.db.models import (
 )
 from app.graph.service import seed_graph
 from app.market.realtime import compute_scope, ensure_config, upsert_quote
-from app.api.routes.realtime import _current_quotes, _latest_oi, _oi_event, _quote_event
+from app.market.indicators.oi_service import latest_oi
+from app.api.routes.realtime import _current_quotes, _oi_event, _quote_event
 from app.web.router import admin_page
 
 
@@ -294,7 +295,7 @@ async def test_latest_oi_and_oi_event(session):
     )
     await session.commit()
 
-    oi = await _latest_oi(session, sec.id)
+    oi = await latest_oi(session, sec.id)
     assert oi is not None
     assert oi["open_position"] == 3030
     assert oi["change_pct"] == pytest.approx(1.0)  # (3030-3000)/3000*100
@@ -309,4 +310,4 @@ async def test_latest_oi_and_oi_event(session):
     empty_sec = Security(ticker="zzz", name="z", security_type="futures", currency="RUB")
     session.add(empty_sec)
     await session.flush()
-    assert await _latest_oi(session, empty_sec.id) is None
+    assert await latest_oi(session, empty_sec.id) is None

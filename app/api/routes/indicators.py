@@ -1,32 +1,27 @@
-from datetime import date
 import time
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.market.candles import load_daily_rows
 from app.db.connection import get_session
-from app.db.models import (
-    MarketCandle,
-    MarketOpenPosition,
-    MarketOpenPositionClientGroup,
-    Security,
-)
+from app.db.models import MarketCandle, Security
+from app.market.candles import load_daily_rows
+from app.market.indicators.adx import calculate_adx
+from app.market.indicators.atr import calculate_atr
 from app.market.indicators.base import IndicatorResult
-from app.market.indicators.oi import calculate_oi
+from app.market.indicators.basis_service import basis_for_ticker
+from app.market.indicators.bollinger import calculate_bollinger
+from app.market.indicators.ema import calculate_ema
+from app.market.indicators.macd import calculate_macd
+from app.market.indicators.oi_service import MissingOpenInterest, calculate_oi_history
 from app.market.indicators.registry import REGISTRY
-from app.market.indicators.volume_profile import calculate_volume_profile
+from app.market.indicators.rsi_indicator import calculate_rsi
 from app.market.indicators.support_resistance import (
     calculate_support_resistance,
 )
-from app.market.indicators.ema import calculate_ema
-from app.market.indicators.macd import calculate_macd
-from app.market.indicators.bollinger import calculate_bollinger
-from app.market.indicators.atr import calculate_atr
-from app.market.indicators.adx import calculate_adx
-from app.market.indicators.rsi_indicator import calculate_rsi
-from app.market.indicators.basis_service import basis_for_ticker
+from app.market.indicators.volume_profile import calculate_volume_profile
 from app.market.moex import MOEXClient
 from app.market.oi_data import client_groups_series
 
@@ -186,8 +181,8 @@ async def calculate_indicator(
         )
 
     if name == "oi":
-        result = _result_to_dict(
-            await _calculate_oi(
+        try:
+            indicator, _ = await calculate_oi_history(
                 session,
                 security,
                 from_date=from_,
@@ -198,7 +193,9 @@ async def calculate_indicator(
                     "price_change_threshold_pct": price_change_threshold_pct,
                 },
             )
-        )
+        except MissingOpenInterest as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = _result_to_dict(indicator)
         if client_groups:
             result["meta"]["client_groups"] = await _oi_client_groups(
                 session, security.id, from_, to
@@ -289,37 +286,6 @@ async def _oi_client_groups(
     return [
         {**item, "date": item["date"].isoformat()} for item in series
     ]
-
-
-async def _calculate_oi(
-    session: AsyncSession,
-    security: Security,
-    from_date: date | None,
-    till_date: date | None,
-    limit: int | None,
-    params: dict,
-) -> IndicatorResult:
-    candles = await load_daily_rows(
-        session, MarketCandle, security.id, from_date=from_date, till_date=till_date, limit=limit
-    )
-    oi_rows = await load_daily_rows(
-        session, MarketOpenPosition, security.id, from_date=from_date, till_date=till_date, limit=limit
-    )
-
-    close_by_date = {c.trading_date: c.close for c in candles}
-    oi_by_date = {r.trading_date: r.open_position for r in oi_rows}
-
-    if not oi_by_date:
-        raise HTTPException(
-            status_code=400,
-            detail="Нет данных по открытым позициям: запустите scripts/update_oi.py --ticker <SECID>",
-        )
-
-    dates = sorted(set(close_by_date) | set(oi_by_date))
-    series = [(d, close_by_date.get(d), oi_by_date.get(d)) for d in dates]
-
-    effective_params = {k: v for k, v in params.items() if v is not None}
-    return calculate_oi(series, params=effective_params)
 
 
 def _result_to_dict(result: IndicatorResult) -> dict:

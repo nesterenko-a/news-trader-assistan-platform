@@ -1,34 +1,53 @@
-from pathlib import Path
 import asyncio
-from datetime import date, datetime, timedelta, timezone
-from io import BytesIO
+import json
 import os
 import re
 import uuid
-import json
+from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
-
-from app.config import get_settings as get_cfg
-from app.brokers import t_invest, appearance as broker_appearance
-from app.brokers import sandbox as broker_sandbox
-from app.brokers import certificates as broker_certificates
-from app.market.oi_chart import build_net_chart, prepare_group_chart
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from fastapi.templating import Jinja2Templates
+from PIL import Image, UnidentifiedImageError
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 
+from app.admin.runner import (
+    SCRIPTS,
+    _pipeline_failed_phase,
+    active_run_id,
+    build_argv,
+    get_script,
+    is_busy,
+    is_daemon_busy,
+    launch,
+    stop,
+)
 from app.alerts.service import (
     get_settings,
     load_alerts,
     mark_all_read,
     mark_read,
-    unread_count,
     update_settings,
+)
+from app.api.routes.sources import (
+    add_source as add_source_api,
+)
+from app.api.routes.sources import (
+    check_sources as check_sources_api,
+)
+from app.api.routes.sources import (
+    remove_source as remove_source_api,
+)
+from app.api.routes.sources import (
+    restore_defaults as restore_defaults_api,
+)
+from app.api.routes.sources import (
+    search_sources as search_sources_api,
 )
 from app.auth import (
     create_session,
@@ -39,38 +58,24 @@ from app.auth import (
 )
 from app.bot.linking import consume_link_code, set_user_chat, unlink_telegram
 from app.bot.push import get_bot_username
-from app.admin.runner import SCRIPTS, _pipeline_failed_phase, active_run_id, build_argv, get_script, is_busy, is_daemon_busy, launch, stop
-from app.api.routes.indicators import _calculate_oi
-from app.feedback.service import (
-    get_rating,
-    ratings_map,
-    record_feedback_for_security,
-    set_feedback,
-    user_stats,
-)
-from app.paper.service import (
-    account_view,
-    close_position,
-    get_or_create_account,
-    latest_closes,
-    reset_account,
-)
-from app.notices.service import dismiss_all_notices, dismiss_notice, notice_state
-from app.market.candles import load_daily_rows
+from app.brokers import appearance as broker_appearance
+from app.brokers import certificates as broker_certificates
+from app.brokers import sandbox as broker_sandbox
+from app.brokers import t_invest
+from app.config import get_settings as get_cfg
 from app.db.connection import get_session
 from app.db.models import (
-    FuturesTemplate,
     Article,
+    Entity,
+    FuturesTemplate,
     GraphCandidate,
     GraphCandidateEvidence,
     Influence,
-    Entity,
     MarketCandle,
     MarketOpenPosition,
-    PortfolioPosition,
     PaperAccount,
     PaperPosition,
-    RealtimeConfig,
+    PortfolioPosition,
     ScriptRun,
     Security,
     Source,
@@ -78,147 +83,84 @@ from app.db.models import (
     TechAnalysis,
     User,
     UserFavorite,
-    UserProfile,
     UserPipelinePref,
+    UserProfile,
     UserSource,
     WatchlistItem,
 )
-from PIL import Image, UnidentifiedImageError
-from app.news.sources_service import (
-    SOURCE_CATEGORIES,
-    add_default_sources_for_user,
-    restore_default_sites,
-    restore_default_sources,
-    user_sources,
+from app.feedback.service import (
+    get_rating,
+    ratings_map,
+    record_feedback_for_security,
+    set_feedback,
+    user_stats,
 )
-from app.api.routes.sources import (
-    add_source as add_source_api,
-    check_sources as check_sources_api,
-    remove_source as remove_source_api,
-    restore_defaults as restore_defaults_api,
-    search_sources as search_sources_api,
-)
-from app.news.feed_check import check_website, validate_feed_url
-from app.schemas import FeedCheckIn, FeedSearchIn, SourceIn
+from app.graph.candidates import approve_candidate, reject_candidate
+from app.graph.map import build_dependency_map
+from app.graph.map_view import build_map_svg
+from app.graph.service import export_graph_records, graph_to_jsonl, resolve_entity_id
+from app.macro.service import event_tickers, list_events, list_security_events
+from app.market.candles import load_daily_rows
+from app.market.indicators.oi import calculate_oi
+from app.market.indicators.oi_service import latest_oi
+from app.market.indicators.volume_profile import calculate_volume_profile
 from app.market.moex import MOEXClient
-from app.market.realtime import ensure_config as realtime_ensure_config
 from app.market.oi_data import (
     client_groups_series,
     futures_for_security,
     nearest_future,
 )
-from app.market.indicators.oi import calculate_oi
-from app.market.indicators.registry import INDICATOR_CATEGORIES, REGISTRY
-from app.market.indicators.volume_profile import calculate_volume_profile
-from app.market.indicators.support_resistance import calculate_support_resistance
-from app.market.indicators.ema import calculate_ema
-from app.market.indicators.macd import calculate_macd
-from app.market.indicators.bollinger import calculate_bollinger
-from app.market.indicators.atr import calculate_atr
-from app.market.indicators.adx import calculate_adx
-from app.market.indicators.rsi_indicator import calculate_rsi
-from app.market.indicators.basis_service import basis_for_ticker
-from app.tech_analysis.service import has_active, list_analyses, retry_analysis, start_analysis
-from app.tech_analysis.confirmation import build_confirmation_chart, closed_candles_label, plans_from_json
+from app.market.realtime import ensure_config as realtime_ensure_config
+from app.news.feed_check import check_website, validate_feed_url
 from app.news.service import load_security_news
+from app.news.sources_service import (
+    SOURCE_CATEGORIES,
+    add_default_sources_for_user,
+    restore_default_sites,
+    user_sources,
+)
+from app.notices.service import dismiss_all_notices, dismiss_notice, notice_state
+from app.paper.service import (
+    account_view,
+    close_position,
+    get_or_create_account,
+    latest_closes,
+    reset_account,
+)
 from app.presentation.factories import WebContextFactory
 from app.presentation.markdown_renderer import render_markdown
 from app.presentation.view import build_strategy_view
-from app.macro.service import event_tickers, list_events, list_security_events
+from app.schemas import FeedCheckIn, FeedSearchIn, SourceIn
 from app.strategy.engine import generate_strategy
-from app.graph.service import (
-    add_influence_with_source,
-    export_graph_records,
-    graph_to_jsonl,
-    resolve_entity_id,
+from app.tech_analysis.confirmation import (
+    build_confirmation_chart,
+    closed_candles_label,
+    plans_from_json,
 )
-from app.graph.candidates import approve_candidate, reject_candidate
-from app.graph.map import build_dependency_map
-from app.graph.map_view import build_map_svg
+from app.tech_analysis.service import (
+    has_active,
+    list_analyses,
+    retry_analysis,
+    start_analysis,
+)
+from app.web.charts import (
+    _build_change_bars,
+    _build_chart,
+    _build_dual_chart,
+    _build_net_bars,
+    _build_volume_bars,
+    _build_volume_profile_view,
+)
+from app.web.context import _base_context, _optional_user, templates
+from app.web.routes.indicators import router as indicators_router
 
 router = APIRouter(tags=["web"])
-templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
-
 RANGE_OPTIONS = {"1d": 1, "7d": 7, "1y": 365, "5y": 5 * 365, "all": None}
-MAX_CHART_POINTS = 360
-SIGNAL_LABELS = {
-    "strong_bull": "Strong Bull",
-    "strong_bear": "Strong Bear",
-    "long_liquidation": "Long Liquidation",
-    "short_covering": "Short Covering",
-    "bearish_setup": "Bearish Setup",
-    "bullish_setup": "Bullish Setup",
-    "cross_up": "Golden Cross",
-    "cross_down": "Death Cross",
-    "hist_positive": "Гистограмма положительная",
-    "hist_negative": "Гистограмма отрицательная",
-    "touch_upper": "Касание верхней полосы",
-    "touch_lower": "Касание нижней полосы",
-    "revert_in": "Возврат внутрь полос",
-    "squeeze": "Сжатие полос (squeeze)",
-    "bullish": "Бычий настрой",
-    "bearish": "Медвежий настрой",
-    "trend": "Тренд",
-    "range": "Флэт (диапазон)",
-}
-
 _web_context_factory = WebContextFactory()
 _moex = MOEXClient()
 _AVATAR_DIR = Path("uploads") / "avatars"
 _MAX_AVATAR_BYTES = 5 * 1024 * 1024
 _AVATAR_FORMATS = {"JPEG", "PNG", "WEBP"}
-
-
-def _build_indicator_charts(
-    series_by_kind: dict[str, list[tuple]], width: int = 900, height: int = 180
-) -> list[dict]:
-    """Линейные графики по сериям значений индикатора (kind -> [(date, value)])."""
-    charts: list[dict] = []
-    for kind, points in series_by_kind.items():
-        valid = [(d, v) for d, v in points if v is not None]
-        if len(valid) < 2:
-            continue
-        vals = [v for _, v in valid]
-        vmin, vmax = min(vals), max(vals)
-        span = (vmax - vmin) or 1.0
-        n = len(valid)
-        coords = []
-        for i, (_, v) in enumerate(valid):
-            x = 10 + i * (width - 20) / (n - 1)
-            y = height - 10 - (v - vmin) / span * (height - 20)
-            coords.append(f"{x:.1f},{y:.1f}")
-        charts.append(
-            {
-                "kind": kind,
-                "points": " ".join(coords),
-                "min": round(vmin, 4),
-                "max": round(vmax, 4),
-                "first_date": valid[0][0].isoformat(),
-                "last_date": valid[-1][0].isoformat(),
-                "width": width,
-                "height": height,
-                "count": n,
-            }
-        )
-    return charts
-
-
-async def _optional_user(
-    request: Request, session: AsyncSession
-) -> User | None:
-    try:
-        return await get_current_user(request, session)
-    except HTTPException:
-        return None
-
-
-async def _base_context(session: AsyncSession, user: User | None) -> dict:
-    unread_alerts = await unread_count(session, user.id) if user is not None else 0
-    return {
-        "user": user,
-        "is_admin": bool(user is not None and user.role == "admin"),
-        "unread_alerts": unread_alerts,
-    }
 
 
 async def _profile_for_user(session: AsyncSession, user_id: int) -> UserProfile | None:
@@ -247,369 +189,6 @@ async def _store_avatar(upload: UploadFile, previous_path: str | None) -> str:
         if previous.is_file():
             previous.unlink()
     return f"avatars/{filename}"
-
-
-def _build_chart(candles: list[MarketCandle], width: int = 900, height: int = 280) -> dict | None:
-    valid = [(c.trading_date, c.close) for c in candles if c.close is not None]
-    if not valid:
-        return None
-    if len(valid) == 1:
-        sampled = [valid[0], valid[0]]
-    else:
-        step = max(1, len(valid) // MAX_CHART_POINTS)
-        sampled = valid[::step]
-
-    prices = [close for _, close in sampled]
-    min_price = min(prices)
-    max_price = max(prices)
-    span = max_price - min_price or 1.0
-    pad = span * 0.05
-    low = min_price - pad
-    high = max_price + pad
-
-    points = []
-    n = len(sampled)
-    for i, (_, close) in enumerate(sampled):
-        x = round(10 + i * (width - 20) / (n - 1), 1)
-        y = round(10 + (high - close) / (high - low) * (height - 20), 1)
-        points.append(f"{x},{y}")
-
-    return {
-        "points": " ".join(points),
-        "min_price": round(min_price, 2),
-        "max_price": round(max_price, 2),
-        "first_date": sampled[0][0].isoformat(),
-        "last_date": sampled[-1][0].isoformat(),
-        "width": width,
-        "height": height,
-    }
-
-
-def _chart_scale(
-    values: list[float | None], width: int, height: int
-) -> tuple[dict | None, list[str]]:
-    """Масштаб и сегменты полилинии; None в ряду разрывает линию."""
-    valid = [v for v in values if v is not None]
-    if not valid:
-        return None, []
-    low = min(valid)
-    high = max(valid)
-    span = high - low or 1.0
-    pad = span * 0.05
-    low -= pad
-    high += pad
-    segments: list[str] = []
-    points: list[str] = []
-    n = len(values)
-    for i, v in enumerate(values):
-        x = round(10 + i * (width - 20) / (n - 1 if n > 1 else 1), 1)
-        if v is None:
-            if points:
-                segments.append(" ".join(points))
-                points = []
-            continue
-        y = round(10 + (high - v) / (high - low) * (height - 20), 1)
-        points.append(f"{x},{y}")
-    if points:
-        segments.append(" ".join(points))
-    return {"low": low, "high": high}, segments
-
-
-def _axis_ticks(low: float, high: float, n: int = 5) -> list[float]:
-    """n равномерных значений между low и high для шкалы оси."""
-    return [low + (high - low) * i / (n - 1) for i in range(n)]
-
-
-def _build_dual_chart(
-    series: list[tuple[date, float | None, float | None]],
-    width: int = 900,
-    height: int = 280,
-) -> dict | None:
-    """Две линии на одной шкале времени: (дата, oi, close) — OI и цена.
-
-    Возвращает также метки осей: даты по X, значения OI и цены по Y.
-    """
-    if not series:
-        return None
-    step = max(1, len(series) // MAX_CHART_POINTS)
-    sampled = series[::step]
-    oi_scale, oi_segments = _chart_scale(
-        [s[1] for s in sampled], width, height
-    )
-    close_scale, close_segments = _chart_scale(
-        [s[2] for s in sampled], width, height
-    )
-    if oi_scale is None:
-        return None
-
-    n = len(sampled)
-
-    def _x(i: int) -> float:
-        return round(10 + i * (width - 20) / (n - 1 if n > 1 else 1), 1)
-
-    def _y(scale: dict, v: float) -> float:
-        return round(
-            10 + (scale["high"] - v) / (scale["high"] - scale["low"])
-            * (height - 20),
-            1,
-        )
-
-    idxs = sorted({round(i * (n - 1) / 4) for i in range(5)}) if n > 1 else [0]
-    date_ticks = [
-        (_x(i), sampled[i][0].strftime("%d.%m")) for i in idxs
-    ]
-    oi_ticks = [
-        (8, _y(oi_scale, v), f"{v:.2f}") for v in _axis_ticks(oi_scale["low"], oi_scale["high"])
-    ]
-    close_ticks = []
-    if close_scale:
-        close_ticks = [
-            (width - 8, _y(close_scale, v), f"{v:.2f}")
-            for v in _axis_ticks(close_scale["low"], close_scale["high"])
-        ]
-    return {
-        "oi_segments": oi_segments,
-        "close_segments": close_segments,
-        "min_oi": round(oi_scale["low"], 2),
-        "max_oi": round(oi_scale["high"], 2),
-        "min_close": round(close_scale["low"], 2) if close_scale else None,
-        "max_close": round(close_scale["high"], 2) if close_scale else None,
-        "first_date": sampled[0][0].isoformat(),
-        "last_date": sampled[-1][0].isoformat(),
-        "date_ticks": date_ticks,
-        "oi_ticks": oi_ticks,
-        "close_ticks": close_ticks,
-        "width": width,
-        "height": height,
-    }
-
-
-def _build_volume_profile_view(meta: dict | None) -> dict | None:
-    """Вид профиля объёма для SVG: узлы, POC/VAH/VAL, размеры."""
-    if not meta or not meta.get("nodes"):
-        return None
-    nodes = meta["nodes"]
-    max_volume = max((n["volume"] for n in nodes), default=0.0) or 1.0
-    bar_h = 8
-    step_price = (nodes[-1]["price"] - nodes[0]["price"]) / max(1, len(nodes))
-
-    def _y(price: float) -> float:
-        frac = (price - nodes[0]["price"]) / max(step_price, 1e-9) - 0.5
-        return round(max(0.0, min(len(nodes) - 1, frac)) * bar_h, 1)
-
-    return {
-        "nodes": nodes,
-        "poc": meta["poc"],
-        "vah": meta["vah"],
-        "val": meta["val"],
-        "y_vah": _y(meta["vah"]),
-        "y_val": _y(meta["val"]),
-        "max_volume": max_volume,
-        "bins": len(nodes),
-        "bar_h": bar_h,
-        "height": 40 + len(nodes) * bar_h,
-        "min_price": nodes[0]["price"],
-        "max_price": nodes[-1]["price"],
-        "from": meta.get("from"),
-        "to": meta.get("to"),
-        "candles": meta.get("candles"),
-    }
-
-
-def _build_change_bars(
-    pairs: list[tuple[date, float | None]],
-    width: int = 900,
-    height: int = 160,
-) -> dict | None:
-    """Столбцы изменения (например OI, %) вокруг нулевой оси."""
-    if not pairs:
-        return None
-    step = max(1, len(pairs) // MAX_CHART_POINTS)
-    sampled = pairs[::step]
-    valid = [v for _, v in sampled if v is not None]
-    if not valid:
-        return None
-    max_abs = max(abs(v) for v in valid) or 1.0
-    mid = 10 + (height - 20) / 2
-    bar_width = max(2.0, (width - 20) / len(sampled) * 0.7)
-    rects: list[str] = []
-    m = len(sampled)
-    for i, (_, v) in enumerate(sampled):
-        if v is None:
-            continue
-        x = round(10 + i * (width - 20) / (m - 1 if m > 1 else 1) - bar_width / 2, 1)
-        h = round((height - 20) * v / (2 * max_abs), 1)
-        y = round(mid - h, 1)
-        color = "#2f7d32" if v >= 0 else "#c0392b"
-        rects.append(
-            f'<rect x="{x}" y="{y}" width="{round(bar_width, 1)}" '
-            f'height="{abs(h)}" fill="{color}" opacity="0.85"/>'
-        )
-    return {
-        "rects": "".join(rects),
-        "zero_y": round(mid, 1),
-        "max_abs": round(max_abs, 2),
-        "width": width,
-        "height": height,
-        "first_date": sampled[0][0].isoformat(),
-        "last_date": sampled[-1][0].isoformat(),
-    }
-
-
-def _build_net_bars(
-    series: list[tuple[date, float | None, float | None]],
-    close_series: list[tuple[date, float | None]],
-    width: int = 900,
-    height: int = 320,
-) -> dict | None:
-    """COT-график нетто-позиций групп (long − short) под ценой.
-
-    Верхняя панель — линия цены close; нижняя — группированные столбцы
-    нетто-позиций физиков (net_ph) и юриков (net_jur) вокруг нулевой оси
-    (пересечение нуля = смена перевеса группы). Канон COT-визуализации.
-    """
-    if not series:
-        return None
-    step = max(1, len(series) // MAX_CHART_POINTS)
-    sampled = series[::step]
-    n = len(sampled)
-    top_h = 110
-    bottom_top = top_h + 26
-    bottom_h = height - bottom_top - 14
-
-    def _x(i: int) -> float:
-        return round(10 + i * (width - 20) / (n - 1 if n > 1 else 1), 1)
-
-    # --- верхняя панель: цена ---
-    close_segments: list[str] = []
-    close_ticks: list[tuple[float, float, str]] = []
-    close_vals = [c for _, c in close_series if c is not None]
-    if close_vals:
-        low, high = min(close_vals), max(close_vals)
-        span = high - low or 1.0
-        pad = span * 0.08
-        low -= pad
-        high += pad
-
-        def _cy(v: float) -> float:
-            return round(8 + (high - v) / (high - low) * (top_h - 16), 1)
-
-        points: list[str] = []
-        for i, (_, c) in enumerate(close_series[:n] or close_series):
-            if i >= n:
-                break
-            if c is None:
-                if points:
-                    close_segments.append(" ".join(points))
-                    points = []
-                continue
-            points.append(f"{_x(i)},{_cy(c)}")
-        if points:
-            close_segments.append(" ".join(points))
-        close_ticks = [
-            (width - 8, _cy(v), f"{v:.2f}")
-            for v in (low, (low + high) / 2, high)
-        ]
-
-    # --- нижняя панель: нетто-позиции ---
-    net_vals = [a for _, a, b in sampled if a is not None] + [
-        b for _, a, b in sampled if b is not None
-    ]
-    max_abs = max((abs(v) for v in net_vals), default=0.0) or 1.0
-    scale = max_abs * 1.12
-    mid = bottom_top + bottom_h / 2
-
-    def _ny(v: float) -> float:
-        return round(mid - v / scale * (bottom_h / 2 - 6), 1)
-
-    zero_y = _ny(0)
-    bar_width = max(2.0, (width - 20) / n * 0.32)
-    rects: list[dict] = []
-    for i, (_, a, b) in enumerate(sampled):
-        x = _x(i)
-        for group, v in (("ph", a), ("jur", b)):
-            if v is None:
-                continue
-            y = _ny(v)
-            h = abs(zero_y - y)
-            if h < 0.4:
-                continue
-            rects.append(
-                {
-                    "x": round(x - bar_width * 1.5 + (0 if group == "ph" else bar_width), 1),
-                    "y": round(min(y, zero_y), 1),
-                    "w": round(bar_width, 1),
-                    "h": round(h, 1),
-                    "group": group,
-                }
-            )
-
-    # Сетка нижней панели: уровни −scale … +scale (нулевая линия выделена отдельно)
-    net_grid = [(_ny(v), f"{v:.2f}") for v in (-scale, -scale / 2, 0, scale / 2, scale)]
-    # Сетка верхней панели (цена)
-    close_grid: list[tuple[float, float, str]] = []
-    if close_vals:
-        for v in (low, (low + high) / 2, high):
-            close_grid.append((10, _cy(v), f"{v:g}"))
-
-    idxs = sorted({round(i * (n - 1) / 4) for i in range(5)}) if n > 1 else [0]
-    date_ticks = [(_x(i), sampled[i][0].strftime("%d.%m")) for i in idxs]
-    net_ticks = [
-        (8, _ny(v), f"{v:.2f}") for v in (-scale, 0, scale)
-    ]
-    return {
-        "width": width,
-        "height": height,
-        "close_segments": close_segments,
-        "close_ticks": close_ticks,
-        "net_rects": rects,
-        "zero_y": round(zero_y, 1),
-        "net_scale": round(scale, 2),
-        "net_ticks": net_ticks,
-        "net_grid": net_grid,
-        "close_grid": close_grid,
-        "date_ticks": date_ticks,
-        "first_date": sampled[0][0].isoformat(),
-        "last_date": sampled[-1][0].isoformat(),
-    }
-
-
-def _build_volume_bars(
-    pairs: list[tuple[date, float | None]],
-    width: int = 900,
-    height: int = 140,
-) -> dict | None:
-    """Столбцы объёма торгов (от нижней линии, в абсолютных значениях)."""
-    if not pairs:
-        return None
-    step = max(1, len(pairs) // MAX_CHART_POINTS)
-    sampled = pairs[::step]
-    valid = [v for _, v in sampled if v is not None]
-    if not valid:
-        return None
-    max_v = max(valid) or 1.0
-    bar_width = max(2.0, (width - 20) / len(sampled) * 0.7)
-    rects: list[str] = []
-    m = len(sampled)
-    base = height - 10
-    for i, (_, v) in enumerate(sampled):
-        if v is None:
-            continue
-        x = round(10 + i * (width - 20) / (m - 1 if m > 1 else 1) - bar_width / 2, 1)
-        h = round((height - 20) * v / max_v, 1)
-        y = round(base - h, 1)
-        rects.append(
-            f'<rect x="{x}" y="{y}" width="{round(bar_width, 1)}" '
-            f'height="{h}" fill="var(--accent)" opacity="0.55"/>'
-        )
-    return {
-        "rects": "".join(rects),
-        "width": width,
-        "height": height,
-        "max_volume": round(max_v),
-        "first_date": sampled[0][0].isoformat(),
-        "last_date": sampled[-1][0].isoformat(),
-    }
 
 
 async def _build_oi_charts(
@@ -835,536 +414,7 @@ async def map_page(
     return templates.TemplateResponse(request, "map.html", context)
 
 
-@router.get("/indicators")
-async def indicators_page(
-    request: Request,
-    name: str = "oi",
-    ticker: str = "",
-    from_: str | None = Query(None, alias="from"),
-    to: str | None = Query(None, alias="to"),
-    oi_change_threshold_pct: float | None = Query(None, gt=0),
-    cg_group: str = "physical",
-    cg_period: str = "1y",
-    vp_period: int | None = Query(None, ge=5, le=3650),
-    fast: int | None = Query(None, ge=2, le=500),
-    slow: int | None = Query(None, ge=3, le=500),
-    signal: int | None = Query(None, ge=2, le=100),
-    sr_window: int | None = Query(None, ge=10, le=500),
-    bb_period: int | None = Query(None, ge=5, le=500),
-    bb_k: float | None = Query(None, gt=0, le=5),
-    atr_period: int | None = Query(None, ge=2, le=500),
-    adx_period: int | None = Query(None, ge=2, le=100),
-    rsi_period: int | None = Query(None, ge=2, le=100),
-    session: AsyncSession = Depends(get_session),
-):
-    """Страница индикаторов: каталог из реестра (OI, Volume Profile, ...)."""
-    raw_from = from_.isoformat() if isinstance(from_, date) else (from_ or "").strip()
-    raw_to = to.isoformat() if isinstance(to, date) else (to or "").strip()
-    period_error = ""
-    try:
-        from_date = date.fromisoformat(raw_from) if raw_from else None
-        to_date = date.fromisoformat(raw_to) if raw_to else None
-    except ValueError:
-        from_date = to_date = None
-        period_error = "Укажите даты в формате ГГГГ-ММ-ДД."
-    if from_date is not None and to_date is not None and from_date > to_date:
-        period_error = "Дата начала периода не может быть позже даты окончания."
-    indicator_name = name if name in REGISTRY else "oi"
-    if indicator_name == "oi" and not period_error:
-        to_date = to_date or date.today()
-        from_date = from_date or (to_date - timedelta(days=30))
-    from_, to = from_date, to_date
-    user = await _optional_user(request, session)
-    context = await _base_context(session, user)
-    category_titles = dict(INDICATOR_CATEGORIES)
-    grouped_indicators = {key: [] for key, _ in INDICATOR_CATEGORIES}
-    other_indicators: list[tuple[str, dict]] = []
-    for key, meta in REGISTRY.items():
-        category = meta.get("category")
-        if category in grouped_indicators:
-            grouped_indicators[category].append((key, meta))
-        else:
-            other_indicators.append((key, meta))
-    indicator_groups = [
-        (category_titles[key], items)
-        for key, items in grouped_indicators.items()
-        if items
-    ]
-    if other_indicators:
-        indicator_groups.append(("Прочие", other_indicators))
-    context["indicator_title"] = REGISTRY[indicator_name]["title"]
-    is_favorite = False
-    if user is not None and ticker:
-        favorite_security = await session.scalar(
-            select(Security).where(Security.ticker == ticker.upper())
-        )
-        is_favorite = bool(
-            favorite_security is not None
-            and await session.scalar(
-                select(UserFavorite.id).where(
-                    UserFavorite.user_id == user.id,
-                    UserFavorite.security_id == favorite_security.id,
-                )
-            )
-        )
-    context["is_favorite"] = is_favorite
-
-    if indicator_name == "volume_profile":
-        vp_period_used = vp_period if vp_period is not None else 60
-        vp = None
-        vp_signals: list[dict] = []
-        vp_error = ""
-        vp_security_name = ""
-        if ticker:
-            security = await session.scalar(
-                select(Security).where(Security.ticker == ticker.upper())
-            )
-            if security is None:
-                vp_error = "Бумага не найдена."
-            else:
-                vp_security_name = security.name
-                vp_candles = await load_daily_rows(
-                    session, MarketCandle, security.id,
-                    from_date=date.today() - timedelta(days=max(vp_period_used * 2, 90)),
-                )
-                vp_result = calculate_volume_profile(
-                    vp_candles, params={"period": vp_period_used}
-                )
-                vp = _build_volume_profile_view(vp_result.meta)
-                vp_signals = [
-                    {"kind": s.kind, "severity": s.severity, "note": s.note}
-                    for s in vp_result.signals
-                ]
-        context.update(
-            {
-                "indicator_name": indicator_name,
-                "indicator_groups": indicator_groups,
-                "ticker": ticker,
-                "vp": vp,
-                "vp_period": vp_period_used,
-                "vp_options": [30, 60, 90, 180, 365],
-                "vp_signals": vp_signals,
-                "vp_error": vp_error,
-                "vp_security_name": vp_security_name,
-                "from": "", "to": "", "oi_threshold": 1.0, "error": "",
-                "chart_oi": None, "chart_change": None, "chart_volume": None,
-                "signals": [], "params_used": None, "security_name": "",
-            }
-        )
-        return templates.TemplateResponse(request, "indicators.html", context)
-
-    if indicator_name in ("ema", "macd"):
-        ema_error = ""
-        ema_security_name = ""
-        ema_charts: list[dict] = []
-        ema_signals: list[dict] = []
-        ema_meta: dict = {}
-        ema_params = {"fast": fast, "slow": slow, "signal": signal}
-        if ticker:
-            security = await session.scalar(
-                select(Security).where(Security.ticker == ticker.upper())
-            )
-            if security is None:
-                ema_error = "Бумага не найдена."
-            else:
-                ema_security_name = security.name
-                eff_fast = fast if fast is not None else 12
-                eff_slow = slow if slow is not None else 26
-                if eff_fast >= eff_slow:
-                    ema_error = "fast должен быть меньше slow"
-                else:
-                    candles = await load_daily_rows(
-                        session, MarketCandle, security.id,
-                        from_date=from_, till_date=to, require_close=True, limit=300,
-                    )
-                    result = (
-                        calculate_ema(candles, params=ema_params)
-                        if indicator_name == "ema"
-                        else calculate_macd(candles, params=ema_params)
-                    )
-                    ema_meta = result.meta
-                    series: dict[str, list[tuple]] = {}
-                    for value in result.values:
-                        series.setdefault(value.kind, []).append(
-                            (value.date, value.value)
-                        )
-                    ema_charts = _build_indicator_charts(series)
-                    ema_signals = [
-                        {
-                            "date": s.date.strftime("%d.%m.%Y"),
-                            "kind": s.kind,
-                            "label": SIGNAL_LABELS.get(s.kind, s.kind),
-                            "severity": s.severity,
-                            "note": s.note,
-                        }
-                        for s in sorted(result.signals, key=lambda s: s.date, reverse=True)
-                    ]
-        context.update(
-            {
-                "indicator_name": indicator_name,
-                "indicator_groups": indicator_groups,
-                "ticker": ticker,
-                "ema_error": ema_error,
-                "ema_security_name": ema_security_name,
-                "ema_charts": ema_charts,
-                "ema_signals": ema_signals,
-                "ema_meta": ema_meta,
-                "ema_params": ema_params,
-                "from": from_.isoformat() if from_ else "",
-                "to": to.isoformat() if to else "",
-                "oi_threshold": 1.0,
-                "error": "",
-                "chart_oi": None,
-                "chart_change": None,
-                "chart_volume": None,
-                "signals": [],
-                "params_used": None,
-                "security_name": "",
-            }
-        )
-        return templates.TemplateResponse(request, "indicators.html", context)
-
-    if indicator_name == "support_resistance":
-        sr_window_used = sr_window if sr_window is not None else 20
-        sr = None
-        sr_signals: list[dict] = []
-        sr_error = ""
-        sr_security_name = ""
-        if ticker:
-            security = await session.scalar(
-                select(Security).where(Security.ticker == ticker.upper())
-            )
-            if security is None:
-                sr_error = "Бумага не найдена."
-            else:
-                sr_security_name = security.name
-                candles = await load_daily_rows(
-                    session, MarketCandle, security.id,
-                    require_close=True, limit=max(sr_window_used * 3, 90),
-                )
-                sr_result = calculate_support_resistance(
-                    candles, params={"window": sr_window_used}
-                )
-                sr = sr_result.meta if sr_result.meta.get("levels") else None
-                sr_signals = [
-                    {"kind": s.kind, "severity": s.severity, "note": s.note}
-                    for s in sr_result.signals
-                ]
-        context.update(
-            {
-                "indicator_name": indicator_name,
-                "indicator_groups": indicator_groups,
-                "ticker": ticker,
-                "sr": sr,
-                "sr_window": sr_window_used,
-                "sr_options": [10, 20, 30, 50, 100],
-                "sr_signals": sr_signals,
-                "sr_error": sr_error,
-                "sr_security_name": sr_security_name,
-                "from": "", "to": "", "oi_threshold": 1.0, "error": "",
-                "chart_oi": None, "chart_change": None, "chart_volume": None,
-                "signals": [], "params_used": None, "security_name": "",
-            }
-        )
-        return templates.TemplateResponse(request, "indicators.html", context)
-
-    if indicator_name == "basis":
-        basis_window = sr_window if sr_window is not None else 5
-        basis_err = ""
-        basis_security_name = ""
-        basis_charts: list[dict] = []
-        basis_signals: list[dict] = []
-        basis_meta: dict = {}
-        if ticker:
-            basis_result = await basis_for_ticker(
-                session, ticker, params={"window": basis_window}
-            )
-            basis_sec = await session.scalar(
-                select(Security).where(Security.ticker == ticker.upper())
-            )
-            basis_security_name = basis_sec.name if basis_sec else ""
-            basis_meta = basis_result.meta
-            series: dict[str, list[tuple]] = {}
-            for value in basis_result.values:
-                series.setdefault(value.kind, []).append((value.date, value.value))
-            basis_charts = _build_indicator_charts(series)
-            basis_signals = [
-                {
-                    "date": s.date.strftime("%d.%m.%Y"),
-                    "kind": s.kind,
-                    "label": SIGNAL_LABELS.get(s.kind, s.kind),
-                    "severity": s.severity,
-                    "note": s.note,
-                }
-                for s in sorted(basis_result.signals, key=lambda s: s.date, reverse=True)
-            ]
-            if basis_meta.get("note"):
-                basis_err = basis_meta["note"]
-            elif not basis_result.values:
-                basis_err = "Нет данных для расчёта базиса (нужны свечи фьючерса и спота)."
-        context.update(
-            {
-                "indicator_name": indicator_name,
-                "indicator_groups": indicator_groups,
-                "ticker": ticker,
-                "basis_error": basis_err,
-                "basis_security_name": basis_security_name,
-                "basis_charts": basis_charts,
-                "basis_signals": basis_signals,
-                "basis_meta": basis_meta,
-                "basis_window": basis_window,
-                "from": from_.isoformat() if from_ else "",
-                "to": to.isoformat() if to else "",
-                "oi_threshold": 1.0, "error": "",
-                "chart_oi": None, "chart_change": None, "chart_volume": None,
-                "signals": [], "params_used": None, "security_name": "",
-            }
-        )
-        return templates.TemplateResponse(request, "indicators.html", context)
-
-    if indicator_name in ("bollinger", "atr", "adx", "rsi"):
-        bb_period_used = bb_period if bb_period is not None else 20
-        bb_k_used = bb_k if bb_k is not None else 2.0
-        atr_period_used = atr_period if atr_period is not None else 14
-        adx_period_used = adx_period if adx_period is not None else 14
-        rsi_period_used = rsi_period if rsi_period is not None else 14
-        tech_error = ""
-        tech_security_name = ""
-        tech_charts: list[dict] = []
-        tech_signals: list[dict] = []
-        tech_meta: dict = {}
-        if ticker:
-            security = await session.scalar(
-                select(Security).where(Security.ticker == ticker.upper())
-            )
-            if security is None:
-                tech_error = "Бумага не найдена."
-            else:
-                tech_security_name = security.name
-                candles = await load_daily_rows(
-                    session, MarketCandle, security.id,
-                    from_date=from_, till_date=to, require_close=True, limit=300,
-                )
-                if indicator_name == "bollinger":
-                    result = calculate_bollinger(
-                        candles,
-                        params={"period": bb_period_used, "k": bb_k_used},
-                    )
-                elif indicator_name == "atr":
-                    result = calculate_atr(candles, params={"period": atr_period_used})
-                elif indicator_name == "rsi":
-                    result = calculate_rsi(candles, params={"period": rsi_period_used})
-                else:
-                    result = calculate_adx(candles, params={"period": adx_period_used})
-                tech_meta = result.meta
-                series: dict[str, list[tuple]] = {}
-                for value in result.values:
-                    series.setdefault(value.kind, []).append((value.date, value.value))
-                tech_charts = _build_indicator_charts(series)
-                tech_signals = [
-                    {
-                        "date": s.date.strftime("%d.%m.%Y"),
-                        "kind": s.kind,
-                        "label": SIGNAL_LABELS.get(s.kind, s.kind),
-                        "severity": s.severity,
-                        "note": s.note,
-                    }
-                    for s in sorted(result.signals, key=lambda s: s.date, reverse=True)
-                ]
-        context.update(
-            {
-                "indicator_name": indicator_name,
-                "indicator_groups": indicator_groups,
-                "ticker": ticker,
-                "tech_error": tech_error,
-                "tech_security_name": tech_security_name,
-                "tech_charts": tech_charts,
-                "tech_signals": tech_signals,
-                "tech_meta": tech_meta,
-                "bb_period": bb_period_used,
-                "bb_k": bb_k_used,
-                "atr_period": atr_period_used,
-                "adx_period": adx_period_used,
-                "rsi_period": rsi_period_used,
-                "from": from_.isoformat() if from_ else "",
-                "to": to.isoformat() if to else "",
-                "oi_threshold": 1.0, "error": "",
-                "chart_oi": None, "chart_change": None, "chart_volume": None,
-                "signals": [], "params_used": None, "security_name": "",
-            }
-        )
-        return templates.TemplateResponse(request, "indicators.html", context)
-
-    error = period_error
-    chart_oi = None
-    chart_change = None
-    chart_volume = None
-    client_groups: list[dict] = []
-    chart_groups_net = None
-    chart_group_positions = None
-    group_positions = None
-    totals: dict = {}
-    signals: list[dict] = []
-    params_used = None
-    security_name = ""
-
-    if ticker and not period_error:
-        security = await session.scalar(
-            select(Security).where(Security.ticker == ticker.upper())
-        )
-        if security is None:
-            error = (
-                "Бумага не найдена. Для фьючерсов сначала скачайте OI: "
-                "админка → «Обновить открытые позиции (OI)» или "
-                "scripts.update_oi --ticker <SECID>."
-            )
-        else:
-            security_name = security.name
-            try:
-                result = await _calculate_oi(
-                    session,
-                    security,
-                    from_date=from_,
-                    till_date=to,
-                    limit=None,
-                    params={
-                        "oi_change_threshold_pct": oi_change_threshold_pct,
-                        "price_change_threshold_pct": None,
-                    },
-                )
-            except HTTPException as exc:
-                error = str(exc.detail)
-                result = None
-            if result is not None:
-                params_used = result.params
-                candles = await load_daily_rows(
-                    session, MarketCandle, security.id,
-                    from_date=from_, till_date=to,
-                )
-                close_by_date = {c.trading_date: c.close for c in candles}
-                volume_by_date = {c.trading_date: c.volume for c in candles}
-                oi_by_date = {
-                    v.date: v.value for v in result.values if v.kind == "oi"
-                }
-                change_by_date = {
-                    v.date: v.value
-                    for v in result.values
-                    if v.kind == "oi_change_pct"
-                }
-                volume_change_by_date = {
-                    v.date: v.value
-                    for v in result.values
-                    if v.kind == "volume_change_pct"
-                }
-                dates = sorted(set(close_by_date) | set(oi_by_date))
-                chart_oi = _build_dual_chart(
-                    [(d, oi_by_date.get(d), close_by_date.get(d)) for d in dates]
-                )
-                chart_change = _build_change_bars(
-                    [(d, change_by_date.get(d)) for d in dates]
-                )
-                chart_volume = _build_volume_bars(
-                    [(d, volume_by_date.get(d)) for d in dates]
-                )
-                client_groups = await client_groups_series(
-                    session, security.id, from_, to
-                )
-                group_positions = prepare_group_chart(
-                    await client_groups_series(session, security.id),
-                    group=cg_group,
-                    period=cg_period,
-                    from_date=from_,
-                    till_date=to,
-                )
-                chart_group_positions = build_net_chart(group_positions["points"])
-                chart_groups_net = _build_net_bars(
-                    [
-                        (
-                            g["date"],
-                            (g.get("physical") or {}).get("net"),
-                            (g.get("juridical") or {}).get("net"),
-                        )
-                        for g in client_groups
-                    ],
-                    [(g["date"], close_by_date.get(g["date"])) for g in client_groups],
-                )
-                totals = {}
-                if client_groups and all(g["physical"] is not None and g["juridical"] is not None for g in client_groups):
-                    def _sum(side: str, key: str) -> int:
-                        return sum(
-                            (g.get(side) or {}).get(key, 0) for g in client_groups
-                        )
-
-                    totals = {
-                        "physical_long": _sum("physical", "long"),
-                        "physical_short": _sum("physical", "short"),
-                        "physical_net": _sum("physical", "net"),
-                        "juridical_long": _sum("juridical", "long"),
-                        "juridical_short": _sum("juridical", "short"),
-                        "juridical_net": _sum("juridical", "net"),
-                        "summary": sum(g.get("summary") or 0 for g in client_groups),
-                    }
-                    total_summary = totals["summary"]
-                    totals["physical_share_pct"] = (
-                        round(totals["physical_long"] * 100.0 / total_summary, 1)
-                        if total_summary
-                        else None
-                    )
-                ordered_signals = sorted(
-                    result.signals, key=lambda s: s.date, reverse=True
-                )
-                signals = [
-                    {
-                        "date": s.date.strftime("%d.%m.%Y"),
-                        "kind": s.kind,
-                        "label": SIGNAL_LABELS.get(s.kind, s.kind),
-                        "severity": s.severity,
-                        "note": s.note,
-                        "volume": s.volume,
-                        "volume_value": volume_by_date.get(s.date),
-                        "volume_change_pct": volume_change_by_date.get(s.date),
-                    }
-                    for s in ordered_signals
-                ]
-
-    oi_live = None
-    if indicator_name == "oi" and ticker:
-        from app.api.routes.realtime import _latest_oi
-        oi_sec = await session.scalar(select(Security).where(Security.ticker == ticker.upper()))
-        if oi_sec is not None:
-            oi_live = await _latest_oi(session, oi_sec.id)
-    context.update(
-        {
-            "ticker": ticker,
-            "from": from_.isoformat() if from_ else "",
-            "to": to.isoformat() if to else "",
-            "oi_threshold": (
-                oi_change_threshold_pct if oi_change_threshold_pct is not None else 1.0
-            ),
-            "oi_live": oi_live,
-            "error": error,
-            "chart_oi": chart_oi,
-            "chart_change": chart_change,
-            "chart_volume": chart_volume,
-            "client_groups": client_groups,
-            "chart_groups_net": chart_groups_net,
-            "chart_group_positions": chart_group_positions,
-            "group_positions": group_positions,
-            "client_groups_totals": totals,
-            "signals": signals,
-            "params_used": params_used,
-            "security_name": security_name,
-            "indicator_name": indicator_name,
-            "indicator_groups": indicator_groups,
-            "vp": None,
-            "vp_period": 60,
-            "vp_options": [30, 60, 90, 180, 365],
-            "vp_signals": [],
-            "vp_error": "",
-            "vp_security_name": "",
-        }
-    )
-    return templates.TemplateResponse(request, "indicators.html", context)
+router.include_router(indicators_router)
 
 
 @router.get("/securities")
@@ -1430,17 +480,16 @@ async def security_page(
         chart_oi, chart_change, chart_oi_volume, chart_groups_net = await _build_oi_charts(
             session, oi_target, oi_period_from, oi_period_to
         )
-        latest_oi = None
+        oi_snapshot = None
         if oi_target.id:
-            from app.api.routes.realtime import _latest_oi
-            latest_oi = await _latest_oi(session, oi_target.id)
+            oi_snapshot = await latest_oi(session, oi_target.id)
         if chart_oi:
             nearest_oi = {
                 "ticker": oi_target.ticker,
                 "name": oi_target.name,
                 "lastdeldate": oi_target.lastdeldate.isoformat() if oi_target.lastdeldate else "",
-                "oi_open": (latest_oi or {}).get("open_position"),
-                "oi_change_pct": (latest_oi or {}).get("change_pct"),
+                "oi_open": (oi_snapshot or {}).get("open_position"),
+                "oi_change_pct": (oi_snapshot or {}).get("change_pct"),
             }
 
     result = await generate_strategy(session, security.ticker)
@@ -1667,7 +716,8 @@ async def top5_page(
     user = await _optional_user(request, session)
     if user is None:
         return RedirectResponse(url="/login", status_code=303)
-    from app.tech_analysis.batch import _deal_qualified, _ticker_list, list_batches, top5 as top5_service
+    from app.tech_analysis.batch import _deal_qualified, _ticker_list, list_batches
+    from app.tech_analysis.batch import top5 as top5_service
 
     instrument_templates = (
         await session.scalars(

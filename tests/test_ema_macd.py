@@ -23,7 +23,7 @@ from app.market.indicators.macd import DEFAULT_PARAMS as MACD_PARAMS
 from app.market.indicators.macd import calculate_macd
 from app.market.indicators.registry import REGISTRY
 from app.strategy.engine import generate_strategy
-from app.web.router import _build_indicator_charts
+from app.web.charts import _build_indicator_charts
 
 
 def _candles(closes: list[float], start: date = date(2026, 1, 1)):
