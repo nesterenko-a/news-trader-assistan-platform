@@ -1,4 +1,5 @@
 import asyncio
+import math
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -43,6 +44,11 @@ class MOEXClient:
         self.base_url = base_url or settings.moex_base_url
 
     async def fetch_quote(self, ticker: str) -> dict | None:
+        return (await self.fetch_quotes({ticker})).get(ticker)
+
+    async def fetch_quotes(self, tickers: set[str]) -> dict[str, dict]:
+        if not tickers:
+            return {}
         url = f"{self.base_url}/engines/stock/markets/shares/boards/TQBR/securities.json"
         params = {
             "iss.meta": "off",
@@ -54,19 +60,39 @@ class MOEXClient:
             resp.raise_for_status()
             data = resp.json()
 
-        columns = data.get("marketdata", {}).get("columns", [])
-        for row in data.get("marketdata", {}).get("data", []):
+        quotes = {}
+        market = data.get("marketdata") if isinstance(data, dict) else None
+        if (
+            not isinstance(market, dict)
+            or not isinstance(market.get("columns"), list)
+            or not all(isinstance(name, str) for name in market["columns"])
+            or not isinstance(market.get("data"), list)
+        ):
+            return {}
+        columns = market["columns"]
+        for row in market["data"]:
+            if not isinstance(row, list):
+                continue
             record = dict(zip(columns, row))
-            if record.get("SECID") == ticker and record.get("LAST") is not None:
-                return {
-                    "ticker": ticker,
-                    "price": float(record["LAST"]),
-                    "open": float(record["OPEN"]) if record.get("OPEN") else None,
-                    "high": float(record["HIGH"]) if record.get("HIGH") else None,
-                    "low": float(record["LOW"]) if record.get("LOW") else None,
-                    "volume": int(record["VOLUME"]) if record.get("VOLUME") else 0,
-                }
-        return None
+            ticker = record.get("SECID")
+            if not isinstance(ticker, str) or ticker not in tickers or ticker in quotes:
+                continue
+            if record.get("LAST") is not None:
+                try:
+                    price = float(record["LAST"])
+                    if not math.isfinite(price):
+                        continue
+                    quotes[ticker] = {
+                        "ticker": ticker,
+                        "price": price,
+                        "open": float(record["OPEN"]) if record.get("OPEN") else None,
+                        "high": float(record["HIGH"]) if record.get("HIGH") else None,
+                        "low": float(record["LOW"]) if record.get("LOW") else None,
+                        "volume": int(record["VOLUME"]) if record.get("VOLUME") else 0,
+                    }
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        return quotes
 
     async def fetch_daily_closes(self, ticker: str, days: int = 60) -> list[float]:
         bars = await self.fetch_daily_bars(ticker, days)

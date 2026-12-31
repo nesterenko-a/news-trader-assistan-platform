@@ -1,3 +1,7 @@
+import asyncio
+import logging
+
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +15,16 @@ from app.schemas import PositionIn, PositionOut, PositionUpdateIn
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 
 _moex = MOEXClient()
+_logger = logging.getLogger(__name__)
+
+
+async def _portfolio_quotes(tickers: set[str]) -> dict[str, dict]:
+    try:
+        async with asyncio.timeout(5):
+            return await _moex.fetch_quotes(tickers)
+    except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+        _logger.warning("Котировки MOEX недоступны для портфеля (%s)", type(exc).__name__)
+        return {}
 
 
 async def _latest_verdict(session: AsyncSession, security_id: int) -> str | None:
@@ -60,9 +74,10 @@ async def list_positions(
             .order_by(PortfolioPosition.opened_at)
         )
     ).all()
+    quotes = await _portfolio_quotes({security.ticker for _, security in rows})
     result = []
     for position, security in rows:
-        quote = await _moex.fetch_quote(security.ticker)
+        quote = quotes.get(security.ticker)
         item = _position_out(security, position, quote["price"] if quote else None)
         item["verdict"] = await _latest_verdict(session, security.id)
         result.append(item)
@@ -128,7 +143,7 @@ async def update_position(
             raise HTTPException(status_code=400, detail="Цена входа должна быть положительной")
         position.avg_price = payload.avg_price
     await session.commit()
-    quote = await _moex.fetch_quote(security.ticker)
+    quote = (await _portfolio_quotes({security.ticker})).get(security.ticker)
     item = _position_out(security, position, quote["price"] if quote else None)
     item["verdict"] = await _latest_verdict(session, security.id)
     return item
