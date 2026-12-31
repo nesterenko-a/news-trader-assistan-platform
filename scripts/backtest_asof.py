@@ -2,12 +2,14 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from statistics import fmean
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.connection import SessionLocal, init_db
 from app.db.models import MarketCandle, Security
+from app.market.candles import load_daily_rows
 from app.strategy.engine import generate_strategy
 
 DEFAULT_HORIZON = 5
@@ -25,16 +27,14 @@ class VerdictResult:
 
 
 async def _load_bars(session: AsyncSession, security_id: int) -> list[tuple[date, float]]:
-    rows = await session.scalars(
-        select(MarketCandle)
-        .where(MarketCandle.security_id == security_id)
-        .order_by(MarketCandle.trading_date)
-    )
-    return [(r.trading_date, r.close) for r in rows if r.close is not None]
+    rows = await load_daily_rows(session, MarketCandle, security_id, require_close=True)
+    return [(r.trading_date, r.close) for r in rows]
 
 
-def evaluate(verdict: str, entry: float | None, exit_price: float | None) -> tuple[float | None, bool | None]:
-    if entry is None or exit_price is None:
+def evaluate(
+    verdict: str, entry: float | None, exit_price: float | None
+) -> tuple[float | None, bool | None]:
+    if entry is None or entry == 0 or exit_price is None:
         return None, None
     ret = exit_price / entry - 1.0
     if verdict == "BUY":
@@ -52,6 +52,8 @@ async def backtest_ticker(
     horizon: int = DEFAULT_HORIZON,
     step_days: int = 1,
 ) -> list[VerdictResult]:
+    if horizon < 1 or step_days < 1:
+        raise ValueError("Горизонт и шаг должны быть положительными")
     security = await session.scalar(select(Security).where(Security.ticker == ticker))
     if security is None:
         return []
@@ -86,7 +88,11 @@ async def backtest_ticker(
 
 
 def build_report(results: list[VerdictResult], horizon: int) -> list[str]:
-    evaluable = [r for r in results if r.correct is not None]
+    evaluable = [
+        r
+        for r in results
+        if r.verdict in ("BUY", "SELL") and r.correct is not None and r.forward_return is not None
+    ]
     lines = []
     for r in sorted(results, key=lambda r: (r.ticker, r.as_of)):
         mark = "OK" if r.correct is True else ("MISS" if r.correct is False else "-")
@@ -95,38 +101,44 @@ def build_report(results: list[VerdictResult], horizon: int) -> list[str]:
 
     lines.append("")
     total = len(evaluable)
+    if results:
+        lines.append(
+            f"Оценено направленных прогнозов среди вердиктов: {total}/{len(results)} ({total / len(results):.1%})"
+        )
+        holds = [r for r in results if r.verdict == "HOLD"]
+        changes = [r.forward_return for r in holds if r.forward_return is not None]
+        lines.append(f"HOLD: {len(holds)}/{len(results)} ({len(holds) / len(results):.1%})")
+        if changes:
+            lines.append(
+                f"После HOLD за {horizon} торговых дней (n={len(changes)}) · "
+                f"среднее изменение цены {fmean(changes):+.2%} · "
+                f"средний модуль изменения {fmean(map(abs, changes)):.2%}"
+            )
     if total == 0:
         lines.append("Нет оцениваемых вердиктов за период.")
         return lines
 
     hits = sum(1 for r in evaluable if r.correct)
-    avg = sum(r.forward_return for r in evaluable if r.forward_return is not None) / total
+    avg = fmean(r.forward_return for r in evaluable)
     lines.append(f"Оценено: {total} · Успех: {hits} ({hits / total:.0%})")
-    lines.append(f"Средняя доходность за {horizon} торговых дней: {avg:+.2%}")
+    lines.append(f"Среднее изменение цены за {horizon} торговых дней для BUY и SELL: {avg:+.2%}")
 
-    lines.append("")
-    lines.append("По вердиктам:")
-    by_verdict: dict[str, list[VerdictResult]] = {}
-    for r in evaluable:
-        by_verdict.setdefault(r.verdict, []).append(r)
-    for verdict, items in sorted(by_verdict.items()):
-        v_hits = sum(1 for r in items if r.correct)
-        v_avg = sum(r.forward_return for r in items if r.forward_return is not None) / len(items)
-        lines.append(
-            f"  {verdict}: {v_hits}/{len(items)} = {v_hits / len(items):.0%} · avg {v_avg:+.2%}"
-        )
-
-    lines.append("")
-    lines.append("По периодам (месяц):")
-    by_period: dict[str, list[VerdictResult]] = {}
-    for r in evaluable:
-        by_period.setdefault(r.as_of.strftime("%Y-%m"), []).append(r)
-    for period, items in sorted(by_period.items()):
-        p_hits = sum(1 for r in items if r.correct)
-        p_avg = sum(r.forward_return for r in items if r.forward_return is not None) / len(items)
-        lines.append(
-            f"  {period}: {len(items)} оценок · {p_hits} OK ({p_hits / len(items):.0%}) · avg {p_avg:+.2%}"
-        )
+    for title, group_key in (
+        ("По вердиктам", lambda r: r.verdict),
+        ("По бумагам", lambda r: r.ticker),
+        ("По периодам (месяц)", lambda r: r.as_of.strftime("%Y-%m")),
+    ):
+        lines.extend(["", title + ":"])
+        groups: dict[str, list[VerdictResult]] = {}
+        for r in evaluable:
+            groups.setdefault(group_key(r), []).append(r)
+        for key, items in sorted(groups.items()):
+            successes = sum(1 for r in items if r.correct)
+            change = fmean(r.forward_return for r in items)
+            lines.append(
+                f"  {key}: {successes}/{len(items)} = {successes / len(items):.0%} · "
+                f"среднее изменение цены {change:+.2%}"
+            )
     return lines
 
 
@@ -146,6 +158,8 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.horizon < 1 or args.step < 1:
+        parser.error("Горизонт и шаг должны быть положительными")
     await init_db()
     async with SessionLocal() as session:
         if args.tickers:
@@ -153,21 +167,29 @@ async def main() -> None:
         else:
             tickers = [
                 s.ticker
-                for s in (
-                    await session.scalars(select(Security).order_by(Security.ticker))
-                ).all()
+                for s in (await session.scalars(select(Security).order_by(Security.ticker))).all()
             ]
         end = date.fromisoformat(args.end) if args.end else date.today()
-        start = date.fromisoformat(args.start) if args.start else end - timedelta(days=DEFAULT_PERIOD_DAYS)
+        start = (
+            date.fromisoformat(args.start)
+            if args.start
+            else end - timedelta(days=DEFAULT_PERIOD_DAYS)
+        )
 
-        print(f"Бэктест «на момент T»: {', '.join(tickers)} · {start} .. {end} · горизонт {args.horizon} торговых дней", flush=True)
+        print(
+            f"Бэктест «на момент T»: {', '.join(tickers)} · {start} .. {end} · горизонт {args.horizon} торговых дней",
+            flush=True,
+        )
         all_results: list[VerdictResult] = []
         for i, ticker in enumerate(tickers, 1):
             print(f"  [{i}/{len(tickers)}] {ticker}: реконструкция вердиктов...", flush=True)
             results = await backtest_ticker(
                 session, ticker, start, end, horizon=args.horizon, step_days=args.step
             )
-            print(f"    {ticker}: оценено {len([r for r in results if r.correct is not None])}", flush=True)
+            print(
+                f"    {ticker}: оценено {len([r for r in results if r.correct is not None])}",
+                flush=True,
+            )
             all_results.extend(results)
 
         lines = build_report(all_results, args.horizon)
