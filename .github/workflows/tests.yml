@@ -85,6 +85,25 @@ jobs:
       - name: Unit tests
         run: python -m pytest -q
 
+  schema:
+    name: PostgreSQL nullability
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Apply Liquibase to a fresh database
+        run: |
+          docker compose -f docker/docker-compose.yml up -d --wait db
+          docker compose -f docker/docker-compose.yml run --rm --no-deps --build migrations
+      - name: Compare columns with SQLAlchemy
+        run: python -m tools.check_nullability
+
   e2e:
     name: E2E (Playwright)
     runs-on: ubuntu-latest

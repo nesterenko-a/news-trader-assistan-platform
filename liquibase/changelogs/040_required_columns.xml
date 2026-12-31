@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.31.xsd">
+
+    <changeSet id="040-align-required-columns" author="newstrader" runInTransaction="true">
+        <preConditions onFail="MARK_RAN">
+            <dbms type="postgresql"/>
+        </preConditions>
+        <sql>
+            SET LOCAL lock_timeout = '5s';
+            ALTER TABLE alert_settings
+                ALTER COLUMN channels SET NOT NULL,
+                ALTER COLUMN min_impact SET NOT NULL;
+            ALTER TABLE alerts
+                ALTER COLUMN created_at SET NOT NULL,
+                ALTER COLUMN headline SET NOT NULL,
+                ALTER COLUMN impact SET NOT NULL,
+                ALTER COLUMN is_ambiguous SET NOT NULL,
+                ALTER COLUMN is_read SET NOT NULL,
+                ALTER COLUMN url SET NOT NULL;
+            ALTER TABLE article_entities
+                ALTER COLUMN article_id SET NOT NULL,
+                ALTER COLUMN entity_id SET NOT NULL,
+                ALTER COLUMN entity_role SET NOT NULL,
+                ALTER COLUMN impact SET NOT NULL,
+                ALTER COLUMN sentiment SET NOT NULL,
+                ALTER COLUMN snippet SET NOT NULL,
+                ALTER COLUMN topic SET NOT NULL;
+            ALTER TABLE articles
+                ALTER COLUMN created_at SET NOT NULL,
+                ALTER COLUMN language SET NOT NULL,
+                ALTER COLUMN published_at SET NOT NULL,
+                ALTER COLUMN source_id SET NOT NULL,
+                ALTER COLUMN source_reputation SET NOT NULL;
+            ALTER TABLE entities
+                ALTER COLUMN aliases SET NOT NULL,
+                ALTER COLUMN meta SET NOT NULL;
+            ALTER TABLE evidence_items
+                ALTER COLUMN graph_path SET NOT NULL,
+                ALTER COLUMN indicator_ref SET NOT NULL,
+                ALTER COLUMN quote SET NOT NULL,
+                ALTER COLUMN strategy_id SET NOT NULL,
+                ALTER COLUMN url SET NOT NULL,
+                ALTER COLUMN weight SET NOT NULL;
+            ALTER TABLE factor_weights
+                ALTER COLUMN description SET NOT NULL;
+            ALTER TABLE influences
+                ALTER COLUMN confidence SET NOT NULL,
+                ALTER COLUMN created_by SET NOT NULL,
+                ALTER COLUMN from_entity_id SET NOT NULL,
+                ALTER COLUMN is_approved SET NOT NULL,
+                ALTER COLUMN kind SET NOT NULL,
+                ALTER COLUMN rationale SET NOT NULL,
+                ALTER COLUMN source_ref SET NOT NULL,
+                ALTER COLUMN strength SET NOT NULL,
+                ALTER COLUMN to_entity_id SET NOT NULL;
+            ALTER TABLE macro_events
+                ALTER COLUMN description SET NOT NULL,
+                ALTER COLUMN expected_impact SET NOT NULL,
+                ALTER COLUMN market_wide SET NOT NULL,
+                ALTER COLUMN region SET NOT NULL;
+            ALTER TABLE market_candles
+                ALTER COLUMN security_id SET NOT NULL,
+                ALTER COLUMN volume SET NOT NULL;
+            ALTER TABLE market_open_positions
+                ALTER COLUMN open_position SET NOT NULL,
+                ALTER COLUMN security_id SET NOT NULL,
+                ALTER COLUMN source SET NOT NULL;
+            ALTER TABLE market_open_positions_client_groups
+                ALTER COLUMN long_pos SET NOT NULL,
+                ALTER COLUMN net_pos SET NOT NULL,
+                ALTER COLUMN participants SET NOT NULL,
+                ALTER COLUMN security_id SET NOT NULL,
+                ALTER COLUMN short_pos SET NOT NULL,
+                ALTER COLUMN summary SET NOT NULL;
+            ALTER TABLE portfolio_positions
+                ALTER COLUMN opened_at SET NOT NULL;
+            ALTER TABLE real_time_quotes
+                ALTER COLUMN volume SET NOT NULL;
+            ALTER TABLE script_runs
+                ALTER COLUMN output SET NOT NULL;
+            ALTER TABLE securities
+                ALTER COLUMN aliases SET NOT NULL,
+                ALTER COLUMN currency SET NOT NULL,
+                ALTER COLUMN market SET NOT NULL,
+                ALTER COLUMN sector SET NOT NULL,
+                ALTER COLUMN security_type SET NOT NULL;
+            ALTER TABLE sessions
+                ALTER COLUMN created_at SET NOT NULL;
+            ALTER TABLE sources
+                ALTER COLUMN category SET NOT NULL,
+                ALTER COLUMN config SET NOT NULL,
+                ALTER COLUMN is_active SET NOT NULL,
+                ALTER COLUMN reputation_score SET NOT NULL;
+            ALTER TABLE strategies
+                ALTER COLUMN confidence SET NOT NULL,
+                ALTER COLUMN generated_at SET NOT NULL,
+                ALTER COLUMN horizon SET NOT NULL,
+                ALTER COLUMN model_version SET NOT NULL,
+                ALTER COLUMN rationale_summary SET NOT NULL,
+                ALTER COLUMN security_id SET NOT NULL;
+            ALTER TABLE system_notices
+                ALTER COLUMN source SET NOT NULL;
+            ALTER TABLE user_feedback
+                ALTER COLUMN comment SET NOT NULL;
+            ALTER TABLE user_sources
+                ALTER COLUMN created_at SET NOT NULL;
+            ALTER TABLE users
+                ALTER COLUMN created_at SET NOT NULL;
+            ALTER TABLE watchlist
+                ALTER COLUMN created_at SET NOT NULL;
+        </sql>
+    </changeSet>
+</databaseChangeLog>
